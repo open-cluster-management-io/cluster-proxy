@@ -16,7 +16,7 @@ require (
 	k8s.io/utils v0.0.0-20260626114624-be93311217bd
 	open-cluster-management.io/addon-framework v1.4.0
 	open-cluster-management.io/api v1.4.0
-	open-cluster-management.io/sdk-go v1.4.0
+	open-cluster-management.io/sdk-go v1.5.0
 	sigs.k8s.io/apiserver-network-proxy/konnectivity-client v0.37.2
 	sigs.k8s.io/controller-runtime v0.25.3
 )
