@@ -140,7 +140,7 @@ require (
 	open-cluster-management.io/cluster-proxy v0.13.0 // indirect
 	open-cluster-management.io/managed-serviceaccount v0.12.0 // indirect
 	open-cluster-management.io/ocm v1.4.0 // indirect
-	open-cluster-management.io/sdk-go v1.4.0 // indirect
+	open-cluster-management.io/sdk-go v1.5.0 // indirect
 	oras.land/oras-go/v2 v2.6.1 // indirect
 	sigs.k8s.io/apiserver-network-proxy v0.37.2 // indirect
 	sigs.k8s.io/apiserver-network-proxy/konnectivity-client v0.37.2 // indirect
