@@ -320,8 +320,8 @@ open-cluster-management.io/addon-framework v1.4.0 h1:nn9uMJ7vQSJCUhWeuT3ne5OiyhI
 open-cluster-management.io/addon-framework v1.4.0/go.mod h1:iApIgIES5/V+Sige38QbU4lrLEXva61Uq2DFQTCId5U=
 open-cluster-management.io/api v1.4.0 h1:pHcuT0dljNVWqiMmwo7OjJ+CW8lZODBzAFJ5u4cgiqg=
 open-cluster-management.io/api v1.4.0/go.mod h1:/qLKuMbMS1+MpirTjaw4BoS3INKG8jV3s5J7iju48tg=
-open-cluster-management.io/sdk-go v1.5.0 h1:+g14VL/quwNhxWRzmAXSK0JH3Q4s2mEff3b9mnKhScM=
-open-cluster-management.io/sdk-go v1.5.0/go.mod h1:QmXMsVKuv1SabVoZenQrA3iubXKRJGiqLltewyc+CW4=
+open-cluster-management.io/sdk-go v1.5.1 h1:ddGtbfRA6GjhPg0J5IEot2t/7SPfZuk358/1hpZv7rE=
+open-cluster-management.io/sdk-go v1.5.1/go.mod h1:QmXMsVKuv1SabVoZenQrA3iubXKRJGiqLltewyc+CW4=
 sigs.k8s.io/apiserver-network-proxy v0.37.2 h1:xP2j7wsu5XporMYPbym5pg70qnrs8ddtohCkybsIm34=
 sigs.k8s.io/apiserver-network-proxy v0.37.2/go.mod h1:+Wt/7WUchHRRxL8Q6Yw7580aA8/DPao+6RT9uRue1t8=
 sigs.k8s.io/apiserver-network-proxy/konnectivity-client v0.37.2 h1:yZmaCveHESCipD6f3cfAhQLqPwtx9TH4IYZfVzLkuOo=
