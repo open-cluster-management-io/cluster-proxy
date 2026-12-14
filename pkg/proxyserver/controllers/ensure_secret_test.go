@@ -58,11 +58,13 @@ func TestEnsureSecretRotation(t *testing.T) {
 
 var _ selfsigned.CertRotation = &dummyRotator{}
 
-type dummyRotator struct{}
+type dummyRotator struct {
+	err error
+}
 
 func (d dummyRotator) EnsureTargetCertKeyPair(
 	signingCertKeyPair *openshiftcrypto.CA,
 	caBundleCerts []*x509.Certificate,
 	fns ...openshiftcrypto.CertificateExtensionFunc) error {
-	return nil
+	return d.err
 }
