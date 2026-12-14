@@ -81,6 +81,18 @@ func TestProxyServerArgs_WithAdditionalArgsAndCipherSuites(t *testing.T) {
 	assert.Equal(t, expected, args)
 }
 
+func TestProxyServerArgs_WithGroups(t *testing.T) {
+	tlsConfig := &sdktls.TLSConfig{
+		Groups: []tls.CurveID{tls.X25519, tls.CurveP256},
+	}
+	args := proxyServerArgs(newTestConfig(3), tlsConfig)
+
+	expected := append(append([]string{}, baseArgs...),
+		"--tls-groups="+sdktls.GroupsToString(tlsConfig.Groups),
+	)
+	assert.Equal(t, expected, args)
+}
+
 func TestNewProxyServerDeployment_SetsPodSecurityContext(t *testing.T) {
 	config := newTestConfig(3)
 	config.Name = "cluster-proxy"
@@ -124,6 +136,46 @@ func TestTLSConfigHash_DiffersOnChange(t *testing.T) {
 		CipherSuites: []uint16{tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384},
 	}
 	assert.NotEqual(t, tlsConfigHash(config1), tlsConfigHash(config2))
+}
+
+func TestProxyServerArgs_WithUnnameableGroup(t *testing.T) {
+	// A numeric code point the profile loader accepts but the bundled
+	// proxy-server cannot parse: the flag must be dropped entirely rather
+	// than rendered as a 0x-prefixed value that fails startup.
+	tlsConfig := &sdktls.TLSConfig{
+		Groups: []tls.CurveID{tls.CurveID(0x1234)},
+	}
+	args := proxyServerArgs(newTestConfig(3), tlsConfig)
+	assert.Equal(t, baseArgs, args)
+}
+
+func TestProxyServerArgs_WithNamedAndUnnameableGroups(t *testing.T) {
+	tlsConfig := &sdktls.TLSConfig{
+		Groups: []tls.CurveID{tls.X25519, tls.CurveID(0x1234)},
+	}
+	args := proxyServerArgs(newTestConfig(3), tlsConfig)
+
+	expected := append(append([]string{}, baseArgs...),
+		"--tls-groups=x25519",
+	)
+	assert.Equal(t, expected, args)
+}
+
+func TestTLSConfigHash_IgnoresDroppedGroups(t *testing.T) {
+	// Dropped groups must not affect the hash: the rendered args are
+	// identical, so the deployment must not roll.
+	namedOnly := &sdktls.TLSConfig{Groups: []tls.CurveID{tls.X25519}}
+	withUnnameable := &sdktls.TLSConfig{Groups: []tls.CurveID{tls.X25519, tls.CurveID(0x1234)}}
+	assert.Equal(t, tlsConfigHash(namedOnly), tlsConfigHash(withUnnameable))
+}
+
+func TestTLSConfigHash_DiffersOnGroupsOnly(t *testing.T) {
+	withoutGroups := &sdktls.TLSConfig{MinVersion: tls.VersionTLS12}
+	withGroups := &sdktls.TLSConfig{
+		MinVersion: tls.VersionTLS12,
+		Groups:     []tls.CurveID{tls.X25519, tls.CurveP256},
+	}
+	assert.NotEqual(t, tlsConfigHash(withoutGroups), tlsConfigHash(withGroups))
 }
 
 func TestTLSConfigHash_EmptyConfig(t *testing.T) {

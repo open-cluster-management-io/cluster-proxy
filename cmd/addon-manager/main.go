@@ -190,8 +190,8 @@ func main() {
 		setupLog.Error(err, "failed to start TLS ConfigMap watcher")
 		os.Exit(1)
 	}
-	klog.Infof("TLS config loaded: minVersion=%s, ciphersuites=%s", sdktls.VersionToString(sdkTLSConfig.MinVersion),
-		sdktls.CipherSuitesToString(sdkTLSConfig.CipherSuites))
+	klog.Infof("TLS config loaded: minVersion=%s, ciphersuites=%s, groups=%s", sdktls.VersionToString(sdkTLSConfig.MinVersion),
+		sdktls.CipherSuitesToString(sdkTLSConfig.CipherSuites), sdktls.GroupsToString(sdkTLSConfig.Groups))
 
 	if err := controllers.RegisterClusterManagementAddonReconciler(
 		mgr,

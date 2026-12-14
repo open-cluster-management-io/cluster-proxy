@@ -106,6 +106,24 @@ var _ = Describe("TLS Profile Test", Serial, Label("tls", "profile", "configurat
 			By("Ensuring the cluster-proxy API path remains available")
 			waitForClusterProxyKubeAPIAvailable()
 		})
+
+		It("should apply named groups from ConfigMap", Label("tls", "flags", "groups"), func() {
+			By("Creating TLS ConfigMap with TLS 1.2 and named groups")
+			deploy, err := getProxyServerDeployment()
+			Expect(err).ToNot(HaveOccurred())
+			generationBeforeUpdate := deploy.Generation
+			tlsProfile := map[string]string{
+				sdktls.ConfigMapKeyMinVersion: "VersionTLS12",
+				sdktls.ConfigMapKeyGroups:     "x25519,secp256r1",
+			}
+			applyConfigMap(hubInstallNamespace, tlsConfigMapName, tlsProfile)
+
+			By("Ensuring the proxy-server is configured with the named groups")
+			waitForProxyServerTLSProfile(generationBeforeUpdate, expectedTLSArgs(tlsProfile))
+
+			By("Ensuring the cluster-proxy API path remains available")
+			waitForClusterProxyKubeAPIAvailable()
+		})
 	})
 
 func getProxyServerDeployment() (*appsv1.Deployment, error) {
@@ -161,6 +179,14 @@ func expectedTLSArgs(data map[string]string) expectedProxyServerTLSArgs {
 		expected.present = append(expected.present, "--cipher-suites="+cs)
 	} else {
 		expected.absentPrefix = append(expected.absentPrefix, "--cipher-suites=")
+	}
+	// The controller parses the ConfigMap value and renders canonical names;
+	// an empty parse, including whitespace-only values, means no flag.
+	parsedGroups, _ := sdktls.ParseGroups(data[sdktls.ConfigMapKeyGroups])
+	if len(parsedGroups) > 0 {
+		expected.present = append(expected.present, "--tls-groups="+sdktls.GroupsToString(parsedGroups))
+	} else {
+		expected.absentPrefix = append(expected.absentPrefix, "--tls-groups=")
 	}
 	return expected
 }
