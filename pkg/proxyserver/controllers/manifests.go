@@ -2,13 +2,16 @@ package controllers
 
 import (
 	"crypto/sha256"
+	"crypto/tls"
 	"fmt"
 	"strconv"
+	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
 
 	proxyv1alpha1 "open-cluster-management.io/cluster-proxy/pkg/apis/proxy/v1alpha1"
@@ -259,6 +262,16 @@ func proxyServerArgs(config *proxyv1alpha1.ManagedProxyConfiguration, tlsConfig 
 		if tlsConfig.MinVersion != 0 {
 			args = append(args, "--tls-min-version="+sdktls.VersionToString(tlsConfig.MinVersion))
 		}
+
+		// The bundled proxy-server binary is built from
+		// apiserver-network-proxy 0.37.3 (see cmd/Dockerfile), which accepts
+		// --tls-groups as names only. The flag is only added when groups are
+		// configured, so a custom ProxyServer.Image built from an older
+		// apiserver-network-proxy keeps working unless the TLS profile
+		// restricts groups.
+		if groups := proxyServerTLSGroups(tlsConfig); groups != "" {
+			args = append(args, "--tls-groups="+groups)
+		}
 	}
 
 	return args
@@ -272,5 +285,27 @@ func tlsConfigHash(tlsConfig *sdktls.TLSConfig) string {
 	h.Write([]byte(sdktls.CipherSuitesToString(tlsConfig.CipherSuites)))
 	h.Write([]byte{0})
 	h.Write([]byte(sdktls.VersionToString(tlsConfig.MinVersion)))
+	h.Write([]byte{0})
+	h.Write([]byte(proxyServerTLSGroups(tlsConfig)))
 	return fmt.Sprintf("%x", h.Sum(nil))[:16]
+}
+
+// proxyServerTLSGroups renders the groups the bundled proxy-server can parse.
+// The profile loader accepts numeric group code points, but the bundled
+// apiserver-network-proxy accepts names only, so groups without a canonical
+// name are dropped with an error rather than failing proxy-server startup.
+func proxyServerTLSGroups(tlsConfig *sdktls.TLSConfig) string {
+	if tlsConfig == nil {
+		return ""
+	}
+	names := make([]string, 0, len(tlsConfig.Groups))
+	for _, group := range tlsConfig.Groups {
+		name := sdktls.GroupsToString([]tls.CurveID{group})
+		if strings.HasPrefix(name, "0x") {
+			klog.Errorf("TLS group 0x%04x has no canonical name the bundled proxy-server accepts; dropping it from --tls-groups", uint16(group))
+			continue
+		}
+		names = append(names, name)
+	}
+	return strings.Join(names, ",")
 }

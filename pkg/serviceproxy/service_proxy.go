@@ -199,12 +199,15 @@ func (s *serviceProxy) Run(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("failed to start TLS ConfigMap watcher: %w", err)
 	}
-	klog.Infof("TLS config loaded: minVersion=%s, ciphersuites=%s", sdktls.VersionToString(sdkTLSConfig.MinVersion),
-		sdktls.CipherSuitesToString(sdkTLSConfig.CipherSuites))
+	klog.Infof("TLS config loaded: minVersion=%s, ciphersuites=%s, groups=%s", sdktls.VersionToString(sdkTLSConfig.MinVersion),
+		sdktls.CipherSuitesToString(sdkTLSConfig.CipherSuites), sdktls.GroupsToString(sdkTLSConfig.Groups))
 
 	tlsConfig := &tls.Config{
 		MinVersion:   sdkTLSConfig.MinVersion,
 		CipherSuites: sdkTLSConfig.CipherSuites,
+		// Named groups from the TLS profile; nil when unconfigured, in which
+		// case Go's default group preferences apply.
+		CurvePreferences: sdkTLSConfig.Groups,
 	}
 
 	healthServer := utils.NewHealthProbeServer(":8000", customChecks...)
