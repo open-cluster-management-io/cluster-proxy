@@ -5,6 +5,8 @@ import (
 )
 
 func TestGetParsedAgentImage(t *testing.T) {
+	original := AgentImageName
+	t.Cleanup(func() { AgentImageName = original })
 	testcases := []struct {
 		agentImageName string
 		expectErr      bool
@@ -75,6 +77,18 @@ func TestGetParsedAgentImage(t *testing.T) {
 
 		if r != c.registry || i != c.image || tag != c.tag {
 			t.Errorf("expect %s, %s, %s, but get %s, %s, %s", c.registry, c.image, c.tag, r, i, tag)
+		}
+	}
+}
+
+func TestAgentImageFollowsConfigurationUpdatesWithoutAnOverride(t *testing.T) {
+	original := AgentImageName
+	t.Cleanup(func() { AgentImageName = original })
+	AgentImageName = ""
+	for _, version := range []string{"v1", "v2"} {
+		_, _, tag, err := GetParsedAgentImage("example.org/agent:" + version)
+		if err != nil || tag != version {
+			t.Fatalf("expected agent %s, got %q (error %v)", version, tag, err)
 		}
 	}
 }
