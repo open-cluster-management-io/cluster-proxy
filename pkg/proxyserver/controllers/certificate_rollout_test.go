@@ -54,7 +54,7 @@ func TestProxyServerRolloutAfterHostnameCertificateRotation(t *testing.T) {
 	requireNoError(t, r.ensureRotation(config, ""))
 	cacheSecrets()
 	oldDeployment := newProxyServerDeployment(config, r.imagePullPolicy, nil)
-	created, _, err := r.ensure(config.Generation, appsv1.SchemeGroupVersion.WithKind("Deployment"), oldDeployment)
+	created, _, err := r.ensure(config, appsv1.SchemeGroupVersion.WithKind("Deployment"), oldDeployment)
 	requireNoError(t, err)
 	assert.True(t, created)
 
