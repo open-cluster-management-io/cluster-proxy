@@ -50,11 +50,6 @@ var _ = Describe("TLS Profile Test", Serial, Label("tls", "profile", "configurat
 		})
 
 		AfterEach(func() {
-			By("Capturing deployment generation before ConfigMap cleanup")
-			deploy, err := getProxyServerDeployment()
-			Expect(err).ToNot(HaveOccurred(), "Failed to get deployment before cleanup")
-			generationBeforeCleanup := deploy.Generation
-
 			var expectedData map[string]string
 			By("Restoring original TLS ConfigMap state")
 			if configMapExisted {
@@ -65,7 +60,7 @@ var _ = Describe("TLS Profile Test", Serial, Label("tls", "profile", "configurat
 			}
 
 			By("Waiting for deployment to be reconciled after ConfigMap cleanup")
-			waitForProxyServerTLSProfile(generationBeforeCleanup, expectedTLSArgs(expectedData))
+			waitForProxyServerTLSProfile(expectedTLSArgs(expectedData))
 
 			By("Waiting for cluster-proxy API path to recover after ConfigMap cleanup")
 			waitForClusterProxyKubeAPIAvailable()
@@ -73,9 +68,6 @@ var _ = Describe("TLS Profile Test", Serial, Label("tls", "profile", "configurat
 
 		It("should apply TLS 1.2 with cipher suites from ConfigMap", Label("tls", "flags", "tls12"), func() {
 			By("Creating TLS ConfigMap with TLS 1.2 and cipher suites")
-			deploy, err := getProxyServerDeployment()
-			Expect(err).ToNot(HaveOccurred())
-			generationBeforeUpdate := deploy.Generation
 			tlsProfile := map[string]string{
 				sdktls.ConfigMapKeyMinVersion:   "VersionTLS12",
 				sdktls.ConfigMapKeyCipherSuites: "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
@@ -83,7 +75,7 @@ var _ = Describe("TLS Profile Test", Serial, Label("tls", "profile", "configurat
 			applyConfigMap(hubInstallNamespace, tlsConfigMapName, tlsProfile)
 
 			By("Ensuring the proxy-server is configured with TLS 1.2 and cipher suites")
-			waitForProxyServerTLSProfile(generationBeforeUpdate, expectedTLSArgs(tlsProfile))
+			waitForProxyServerTLSProfile(expectedTLSArgs(tlsProfile))
 
 			By("Ensuring the cluster-proxy API path remains available")
 			waitForClusterProxyKubeAPIAvailable()
@@ -91,9 +83,6 @@ var _ = Describe("TLS Profile Test", Serial, Label("tls", "profile", "configurat
 
 		It("should apply TLS 1.3 with cipher suites from ConfigMap", Label("tls", "flags", "tls13"), func() {
 			By("Creating TLS ConfigMap with TLS 1.3 and cipher suites")
-			deploy, err := getProxyServerDeployment()
-			Expect(err).ToNot(HaveOccurred())
-			generationBeforeUpdate := deploy.Generation
 			tlsProfile := map[string]string{
 				sdktls.ConfigMapKeyMinVersion:   "VersionTLS13",
 				sdktls.ConfigMapKeyCipherSuites: "TLS_AES_128_GCM_SHA256,TLS_AES_256_GCM_SHA384",
@@ -101,7 +90,7 @@ var _ = Describe("TLS Profile Test", Serial, Label("tls", "profile", "configurat
 			applyConfigMap(hubInstallNamespace, tlsConfigMapName, tlsProfile)
 
 			By("Ensuring the proxy-server is configured with TLS 1.3 and cipher suites")
-			waitForProxyServerTLSProfile(generationBeforeUpdate, expectedTLSArgs(tlsProfile))
+			waitForProxyServerTLSProfile(expectedTLSArgs(tlsProfile))
 
 			By("Ensuring the cluster-proxy API path remains available")
 			waitForClusterProxyKubeAPIAvailable()
@@ -109,9 +98,6 @@ var _ = Describe("TLS Profile Test", Serial, Label("tls", "profile", "configurat
 
 		It("should apply named groups from ConfigMap", Label("tls", "flags", "groups"), func() {
 			By("Creating TLS ConfigMap with TLS 1.2 and named groups")
-			deploy, err := getProxyServerDeployment()
-			Expect(err).ToNot(HaveOccurred())
-			generationBeforeUpdate := deploy.Generation
 			tlsProfile := map[string]string{
 				sdktls.ConfigMapKeyMinVersion: "VersionTLS12",
 				sdktls.ConfigMapKeyGroups:     "x25519,secp256r1",
@@ -119,7 +105,7 @@ var _ = Describe("TLS Profile Test", Serial, Label("tls", "profile", "configurat
 			applyConfigMap(hubInstallNamespace, tlsConfigMapName, tlsProfile)
 
 			By("Ensuring the proxy-server is configured with the named groups")
-			waitForProxyServerTLSProfile(generationBeforeUpdate, expectedTLSArgs(tlsProfile))
+			waitForProxyServerTLSProfile(expectedTLSArgs(tlsProfile))
 
 			By("Ensuring the cluster-proxy API path remains available")
 			waitForClusterProxyKubeAPIAvailable()
@@ -191,7 +177,7 @@ func expectedTLSArgs(data map[string]string) expectedProxyServerTLSArgs {
 	return expected
 }
 
-func waitForProxyServerTLSProfile(previousGeneration int64, expected expectedProxyServerTLSArgs) {
+func waitForProxyServerTLSProfile(expected expectedProxyServerTLSArgs) {
 	Eventually(func() error {
 		deploy, err := getProxyServerDeployment()
 		if err != nil {
@@ -200,7 +186,7 @@ func waitForProxyServerTLSProfile(previousGeneration int64, expected expectedPro
 		if err := expectProxyServerArgs(deploy, expected); err != nil {
 			return err
 		}
-		return expectProxyServerReady(deploy, previousGeneration)
+		return expectProxyServerReady(deploy)
 	}).WithTimeout(4 * time.Minute).WithPolling(5 * time.Second).ShouldNot(HaveOccurred())
 }
 
@@ -226,7 +212,7 @@ func expectProxyServerArgs(deploy *appsv1.Deployment, expected expectedProxyServ
 	return nil
 }
 
-func expectProxyServerReady(deploy *appsv1.Deployment, _ int64) error {
+func expectProxyServerReady(deploy *appsv1.Deployment) error {
 	if deploy.Status.ObservedGeneration < deploy.Generation {
 		return fmt.Errorf("deployment generation %d not yet observed, observed=%d", deploy.Generation, deploy.Status.ObservedGeneration)
 	}
