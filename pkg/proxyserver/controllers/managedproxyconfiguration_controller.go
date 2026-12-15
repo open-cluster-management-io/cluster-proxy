@@ -3,9 +3,12 @@ package controllers
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -37,6 +40,7 @@ import (
 	corev1listers "k8s.io/client-go/listers/core/v1"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/clock"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	ctrlcache "sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -57,6 +61,8 @@ func RegisterClusterManagementAddonReconciler(
 	secretInformer informercorev1.SecretInformer,
 	imagePullPolicy string,
 	ownerReference *metav1.OwnerReference,
+	hubNamespace string,
+	signerSecret types.NamespacedName,
 	tlsConfig *sdktls.TLSConfig,
 ) error {
 	r := &ManagedProxyConfigurationReconciler{
@@ -65,6 +71,9 @@ func RegisterClusterManagementAddonReconciler(
 		SelfSigner:                 selfSigner,
 		CAPair:                     selfSigner.CA(),
 		configuredCertificateOwner: ownerReference,
+		nativeClient:               nativeClient,
+		hubNamespace:               hubNamespace,
+		signerSecret:               signerSecret,
 		SecretLister:               secretInformer.Lister(),
 		SecretGetter:               nativeClient.CoreV1(),
 		ServiceGetter:              nativeClient.CoreV1(),
@@ -88,6 +97,9 @@ type ManagedProxyConfigurationReconciler struct {
 
 	configReader               client.Reader
 	configuredCertificateOwner *metav1.OwnerReference
+	nativeClient               kubernetes.Interface
+	hubNamespace               string
+	signerSecret               types.NamespacedName
 	imagePullPolicy            string
 	tlsConfig                  *sdktls.TLSConfig
 }
@@ -130,7 +142,7 @@ func (c *ManagedProxyConfigurationReconciler) Reconcile(ctx context.Context, req
 }
 
 func (c *ManagedProxyConfigurationReconciler) reconcileResources(ctx context.Context, config *proxyv1alpha1.ManagedProxyConfiguration) ([]metav1.Condition, string, error) {
-	if err := c.ensureBasicResources(config); err != nil {
+	if err := c.ensureBasicResources(ctx, config); err != nil {
 		return nil, "ResourcePreparationFailed", err
 	}
 	secrets, err := c.ensureCertificateOwners(ctx, config)
@@ -174,14 +186,18 @@ func (c *ManagedProxyConfigurationReconciler) deployProxyServer(config *proxyv1a
 	// The proxy-server loads its certificates at startup, so Secret updates must change the Pod template.
 	deployment.Spec.Template.Annotations = map[string]string{common.AnnotationKeyServingCertHash: certHash}
 
-	resources := []client.Object{
-		newServiceAccount(config),
+	var resources []client.Object
+	// Helm manages the ServiceAccount shared by the hub components.
+	if config.Spec.ProxyServer.Namespace != c.hubNamespace {
+		resources = append(resources, newServiceAccount(config))
+	}
+	resources = append(resources,
 		newProxyService(config),
 		newProxySecret(config, caData),
 		deployment,
 		newProxyServerRole(config),
 		newProxyServerRoleBinding(config),
-	}
+	)
 	anyCreated := false
 	createdKinds := sets.NewString()
 	anyUpdated := false
@@ -313,6 +329,8 @@ func (c *ManagedProxyConfigurationReconciler) ensure(config *proxyv1alpha1.Manag
 		}
 	}
 
+	// Updating a pre-existing resource must not transfer ownership.
+	resourceToUpdate.SetOwnerReferences(current.GetOwnerReferences())
 	resourceToUpdate.SetResourceVersion(current.GetResourceVersion())
 	if err := c.Update(context.TODO(), resourceToUpdate); err != nil {
 		if apierrors.IsConflict(err) {
@@ -417,9 +435,69 @@ func (c *ManagedProxyConfigurationReconciler) ensureEntrypoint(config *proxyv1al
 	return "", nil
 }
 
-func (c *ManagedProxyConfigurationReconciler) ensureBasicResources(config *proxyv1alpha1.ManagedProxyConfiguration) error {
+func (c *ManagedProxyConfigurationReconciler) ensureBasicResources(ctx context.Context, config *proxyv1alpha1.ManagedProxyConfiguration) error {
+	if config.Spec.ProxyServer.Namespace == c.hubNamespace {
+		if err := c.protectHubServiceAccount(ctx); err != nil {
+			return fmt.Errorf("failed to protect the hub ServiceAccount: %w", err)
+		}
+	}
 	if err := c.ensureNamespace(config); err != nil {
 		return err
+	}
+	return c.ensureSignerSecret(ctx)
+}
+
+// Older managers made the Helm-installed account a dependent of a proxy
+// configuration. Repair it even when the rendered manifest hasn't changed.
+func (c *ManagedProxyConfigurationReconciler) protectHubServiceAccount(ctx context.Context) error {
+	accounts := c.nativeClient.CoreV1().ServiceAccounts(c.hubNamespace)
+	account, err := accounts.Get(ctx, common.AddonName, metav1.GetOptions{})
+	if err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	before := len(account.OwnerReferences)
+	account.OwnerReferences = slices.DeleteFunc(account.OwnerReferences, func(ref metav1.OwnerReference) bool {
+		return isProxyConfigOwner(&ref) && !ptr.Deref(ref.Controller, false) && ptr.Deref(ref.BlockOwnerDeletion, false)
+	})
+	if len(account.OwnerReferences) == before {
+		return nil
+	}
+	_, err = accounts.Update(ctx, account, metav1.UpdateOptions{})
+	return err
+}
+
+func (c *ManagedProxyConfigurationReconciler) ensureSignerSecret(ctx context.Context) error {
+	if c.signerSecret.Name == "" {
+		return nil
+	}
+	_, err := c.SecretGetter.Secrets(c.signerSecret.Namespace).Get(ctx, c.signerSecret.Name, metav1.GetOptions{})
+	if err == nil {
+		return nil
+	}
+	if !apierrors.IsNotFound(err) {
+		return fmt.Errorf("failed checking signer secret %s: %w", c.signerSecret, err)
+	}
+
+	// All configurations share the manager's signer. Only the current default
+	// configuration can own it, regardless of which reconcile noticed the loss.
+	owner := &proxyv1alpha1.ManagedProxyConfiguration{}
+	if err := c.Get(ctx, client.ObjectKey{Name: common.AddonName}, owner); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if !owner.DeletionTimestamp.IsZero() {
+		return nil
+	}
+
+	// Reuse the in-memory key pair so previously issued certificates stay valid.
+	caKeyData, err := x509.MarshalPKCS8PrivateKey(c.SelfSigner.GetSigner())
+	if err != nil {
+		return fmt.Errorf("failed marshaling the signing CA key: %w", err)
+	}
+	_, err = selfsigned.DumpCASecret(c.nativeClient, c.signerSecret.Namespace, c.signerSecret.Name,
+		c.SelfSigner.CAData(), pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: caKeyData}),
+		selfsigned.NewOwnerReferenceFromConfig(owner))
+	if err != nil {
+		return fmt.Errorf("failed restoring signer secret %s: %w", c.signerSecret, err)
 	}
 	return nil
 }
