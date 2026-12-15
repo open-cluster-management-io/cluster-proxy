@@ -22,6 +22,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/utils/clock"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	proxyv1alpha1 "open-cluster-management.io/cluster-proxy/pkg/apis/proxy/v1alpha1"
 	"open-cluster-management.io/cluster-proxy/pkg/common"
@@ -161,6 +162,14 @@ func TestProxyServerRolloutForServingCertificateChanges(t *testing.T) {
 			assert.False(t, modified)
 		})
 	}
+}
+
+func TestDeletedConfigurationIgnoresLateSecretEvents(t *testing.T) {
+	r, config, _ := newCertificateRolloutReconciler(t)
+	requireNoError(t, proxyv1alpha1.AddToScheme(r.Scheme()))
+	result, err := r.Reconcile(t.Context(), reconcile.Request{NamespacedName: types.NamespacedName{Name: config.Name}})
+	requireNoError(t, err)
+	assert.True(t, result.IsZero())
 }
 
 func TestProxyServerCertificateReadFailurePreservesDeployment(t *testing.T) {

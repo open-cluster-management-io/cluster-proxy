@@ -128,7 +128,7 @@ func (c *ManagedProxyConfigurationReconciler) Reconcile(ctx context.Context, req
 	// get the related proxy configuration
 	config := &proxyv1alpha1.ManagedProxyConfiguration{}
 	if err := c.Get(ctx, types.NamespacedName{Name: request.Name}, config); err != nil {
-		return reconcile.Result{}, err
+		return reconcile.Result{}, client.IgnoreNotFound(err)
 	}
 
 	// ensure mandatory resources
