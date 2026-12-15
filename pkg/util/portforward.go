@@ -8,7 +8,6 @@ import (
 	"math/rand"
 	"net"
 	"net/http"
-	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -21,18 +20,24 @@ import (
 	"k8s.io/apimachinery/pkg/util/runtime"
 	coreclient "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/rest"
-	"k8s.io/client-go/transport/spdy"
 	"k8s.io/klog/v2"
 	"k8s.io/streaming/pkg/httpstream"
+	"k8s.io/streaming/pkg/httpstream/spdy"
 )
 
 type LocalProxyServer interface {
+	// Listen starts accepting local connections. Canceling ctx or calling
+	// the returned stop function closes the listener and clears readiness.
+	// Stop waits up to 30 seconds for established tunnels to drain.
 	Listen(ctx context.Context) (func(), error)
 }
 
 // PortForwardProtocolV1Name is the subprotocol used for port forwarding.
 const PortForwardProtocolV1Name = "portforward.k8s.io"
 
+// NewRoundRobinLocalProxy forwards local connections to ready proxy-server Pods.
+// Listen sets readiness to true as soon as the listener binds, before the
+// first tunnel connects. The proxy-agent checks tunnel availability separately.
 func NewRoundRobinLocalProxy(
 	restConfig *rest.Config,
 	readiness *atomic.Value,
@@ -49,6 +54,8 @@ func NewRoundRobinLocalProxy(
 	)
 }
 
+// NewRoundRobinLocalProxyWithReqId is like NewRoundRobinLocalProxy with a
+// specified initial request ID.
 func NewRoundRobinLocalProxyWithReqId( //nolint:revive // exported name is part of the public API
 	restConfig *rest.Config,
 	readiness *atomic.Value,
@@ -62,8 +69,7 @@ func NewRoundRobinLocalProxyWithReqId( //nolint:revive // exported name is part 
 		podSelector:          podSelector,
 		targetPort:           targetPort,
 		reqID:                reqId,
-		lock:                 &sync.Mutex{},
-		firstConnReceived:    readiness,
+		ready:                readiness,
 	}
 }
 
@@ -74,45 +80,79 @@ type roundRobin struct {
 	podSelector          string
 	targetPort           int32
 
-	restConfig        *rest.Config
-	lock              *sync.Mutex
-	reqID             int
-	firstConnReceived *atomic.Value
+	restConfig *rest.Config
+	lock       sync.Mutex
+	reqID      int
+	ready      *atomic.Value
 }
 
 func (r *roundRobin) Listen(ctx context.Context) (func(), error) {
-	klog.V(4).Infof("Started local proxy server at port %d", r.targetPort)
-	listener, err := net.Listen(
-		"tcp",
-		net.JoinHostPort("localhost", strconv.Itoa(int(r.targetPort))))
+	listener, err := net.Listen("tcp", net.JoinHostPort("localhost", strconv.Itoa(int(r.targetPort))))
 	if err != nil {
-		return nil, fmt.Errorf("unable to create listener: Error %s", err)
+		return nil, fmt.Errorf("listen for port forwards: %w", err)
 	}
-	go func() {
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			default:
-				conn, err := listener.Accept()
-				if err != nil {
-					if !strings.Contains(strings.ToLower(err.Error()), "use of closed network connection") {
-						runtime.HandleError(fmt.Errorf("error accepting connection on port %d: %v", r.targetPort, err))
-						continue
-					}
-				}
-				if conn != nil {
-					go func() {
-						if err := r.handle(ctx, conn); err != nil {
-							runtime.HandleError(fmt.Errorf("error handling connection: %v", err))
-						}
-					}()
-				}
-			}
-		}
-	}()
-	return func() { listener.Close() }, nil
+	klog.V(4).Infof("Started local proxy server at %s", listener.Addr())
+	return r.serve(ctx, listener, 30*time.Second), nil
+}
 
+func (r *roundRobin) serve(ctx context.Context, listener net.Listener, drainTimeout time.Duration) func() {
+	// ANP sends its drain notification over established tunnels after SIGTERM.
+	// Only new connections and unfinished handshakes should stop immediately.
+	setupCtx, stopSetup := context.WithCancel(ctx)
+	streamCtx, stopStreams := context.WithCancel(context.WithoutCancel(ctx))
+	r.ready.Store(true)
+	drained := make(chan struct{})
+	go func() {
+		var active sync.WaitGroup
+		for {
+			conn, err := acceptProxyConnection(setupCtx, listener)
+			if err != nil {
+				break
+			}
+			active.Go(func() {
+				if err := r.handle(setupCtx, streamCtx, conn); err != nil && setupCtx.Err() == nil {
+					runtime.HandleError(fmt.Errorf("forwarding port %d: %w", r.targetPort, err))
+				}
+			})
+		}
+		stopSetup()
+		active.Wait()
+		close(drained)
+	}()
+
+	stopped := make(chan struct{})
+	context.AfterFunc(setupCtx, func() {
+		r.ready.Store(false)
+		listener.Close()
+		select {
+		case <-drained:
+		case <-time.After(drainTimeout):
+			klog.V(2).Info("Port-forward drain period ended, closing remaining tunnels")
+		}
+		stopStreams()
+		close(stopped)
+	})
+	return func() {
+		stopSetup()
+		<-stopped
+	}
+}
+
+// Accept can report errors for individual connections even when the listener
+// is still usable. Back off until it recovers or shutdown closes the listener.
+func acceptProxyConnection(ctx context.Context, listener net.Listener) (net.Conn, error) {
+	for delay := 5 * time.Millisecond; ; delay = min(2*delay, time.Second) {
+		conn, err := listener.Accept()
+		if err == nil || errors.Is(err, net.ErrClosed) || ctx.Err() != nil {
+			return conn, err
+		}
+		klog.Warningf("Accepting proxy connection: %v, retrying in %s", err, delay)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(delay):
+		}
+	}
 }
 
 func readyProxyServer(pod *corev1.Pod) bool {
@@ -122,16 +162,16 @@ func readyProxyServer(pod *corev1.Pod) bool {
 		})
 }
 
-func (r *roundRobin) selectReadyProxyServer(ctx context.Context) (*url.URL, error) {
+func (r *roundRobin) selectReadyProxyServer(ctx context.Context) (string, error) {
 	client, err := coreclient.NewForConfig(r.restConfig)
 	if err != nil {
-		return nil, fmt.Errorf("create hub client: %w", err)
+		return "", fmt.Errorf("create hub client: %w", err)
 	}
 	pods, err := client.Pods(r.proxyServerNamespace).List(ctx, metav1.ListOptions{
 		LabelSelector: r.podSelector,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("list proxy server pods: %w", err)
+		return "", fmt.Errorf("list proxy server pods: %w", err)
 	}
 	var candidates []string
 	for i := range pods.Items {
@@ -140,151 +180,159 @@ func (r *roundRobin) selectReadyProxyServer(ctx context.Context) (*url.URL, erro
 		}
 	}
 	if len(candidates) == 0 {
-		return nil, errors.New("no ready proxy server pods found")
+		return "", errors.New("no ready proxy server pods found")
 	}
 
 	pod := candidates[rand.Intn(len(candidates))]
 	klog.Infof("Forwarding to pod %s", pod)
 	return client.RESTClient().Post().Namespace(r.proxyServerNamespace).
-		Resource("pods").Name(pod).SubResource("portforward").URL(), nil
+		Resource("pods").Name(pod).SubResource("portforward").URL().String(), nil
 }
 
-func (r *roundRobin) handle(ctx context.Context, conn net.Conn) error {
-	defer conn.Close()
-	endpoint, err := r.selectReadyProxyServer(ctx)
+// Use the HTTP transport for the upgrade so canceling ctx interrupts the wait
+// for response headers. The SPDY dialer reads the response directly from TCP.
+func (r *roundRobin) openPortForward(ctx context.Context, endpoint string) (net.Conn, error) {
+	config := *r.restConfig
+	config.NextProtos = []string{"http/1.1"}
+	transport, err := rest.TransportFor(&config)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	transport, upgrader, err := spdy.RoundTripperFor(r.restConfig)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	req.Header.Set(httpstream.HeaderConnection, "Upgrade")
+	req.Header.Set(httpstream.HeaderUpgrade, spdy.HeaderSpdy31)
+	req.Header.Set(httpstream.HeaderProtocolVersion, PortForwardProtocolV1Name)
+	resp, err := transport.RoundTrip(req)
+	if err != nil {
+		return nil, err
+	}
+	body, ok := resp.Body.(io.ReadWriteCloser)
+	if resp.StatusCode != http.StatusSwitchingProtocols || !ok ||
+		!strings.EqualFold(resp.Header.Get(httpstream.HeaderUpgrade), spdy.HeaderSpdy31) {
+		resp.Body.Close()
+		return nil, fmt.Errorf("expected SPDY upgrade, got %s with Upgrade %q", resp.Status, resp.Header.Get(httpstream.HeaderUpgrade))
+	}
+	return upgradedConn{body}, nil
+}
 
+func (r *roundRobin) handle(setupCtx, streamCtx context.Context, local net.Conn) error {
+	defer local.Close()
+	endpoint, err := r.selectReadyProxyServer(setupCtx)
+	if err != nil {
+		return err
+	}
+	upstream, err := r.openPortForward(setupCtx, endpoint)
+	if err != nil {
+		return fmt.Errorf("upgrade port forward: %w", err)
+	}
+	streams, err := spdy.NewClientConnectionWithPings(upstream, 5*time.Second)
+	if err != nil {
+		return fmt.Errorf("start SPDY connection: %w", err)
+	}
+	defer func() {
+		// Close the socket first so a stalled peer cannot block stream resets.
+		upstream.Close()
+		streams.Close()
+	}()
+
+	// CreateStream can wait for an acknowledgement even after the socket
+	// closes. Let shutdown release both sockets without waiting for that timer.
+	dataStream := make(chan httpstream.Stream, 1)
+	remoteError := make(chan error, 1)
+	go func() {
+		if err := r.openStreams(streams, dataStream); err != nil {
+			remoteError <- err
+		}
+	}()
+	select {
+	case <-setupCtx.Done():
+		return setupCtx.Err()
+	case err := <-remoteError:
+		return err
+	case stream := <-dataStream:
+		return forwardStreams(streamCtx, local, stream, remoteError)
+	}
+}
+
+// openStreams publishes the data stream when both streams are ready, then
+// reports any forwarding error sent by the server.
+func (r *roundRobin) openStreams(conn httpstream.Connection, data chan<- httpstream.Stream) error {
 	r.lock.Lock()
-	currentID := r.reqID
+	id := r.reqID
 	r.reqID++
 	r.lock.Unlock()
 
-	dialer := spdy.NewDialer(upgrader, &http.Client{Transport: transport}, "POST", endpoint)
-	streamConn, _, err := dialer.Dial(PortForwardProtocolV1Name)
-	if err != nil {
-		return err
-	}
-	defer streamConn.Close()
-
-	// create error stream
 	headers := http.Header{}
+	headers.Set(corev1.PortHeader, strconv.Itoa(int(r.targetPort)))
+	headers.Set(corev1.PortForwardRequestIDHeader, strconv.Itoa(id))
 	headers.Set(corev1.StreamType, corev1.StreamTypeError)
-	headers.Set(corev1.PortHeader, fmt.Sprintf("%d", r.targetPort))
-	headers.Set(corev1.PortForwardRequestIDHeader, strconv.Itoa(currentID))
-
-	errorStream, err := streamConn.CreateStream(headers)
+	errorStream, err := conn.CreateStream(headers)
 	if err != nil {
-		runtime.HandleError(fmt.Errorf("error creating error stream for port %d -> %d: %v", r.targetPort, r.targetPort, err))
-		return err
+		return fmt.Errorf("create error stream: %w", err)
 	}
-	// we're not writing to this stream
-	errorStream.Close()
+	if err := errorStream.Close(); err != nil {
+		return fmt.Errorf("close error stream for writing: %w", err)
+	}
 
-	errorChan := make(chan error)
-	go func() {
-		message, err := io.ReadAll(errorStream)
-		switch {
-		case err != nil:
-			errorChan <- fmt.Errorf("error reading from error stream for port %d -> %d: %v", r.targetPort, r.targetPort, err)
-		case len(message) > 0:
-			errorChan <- fmt.Errorf("an error occurred forwarding %d -> %d: %v", r.targetPort, r.targetPort, string(message))
-		}
-		close(errorChan)
-	}()
-
-	// create data stream
 	headers.Set(corev1.StreamType, corev1.StreamTypeData)
-	dataStream, err := streamConn.CreateStream(headers)
+	dataStream, err := conn.CreateStream(headers)
 	if err != nil {
-		runtime.HandleError(fmt.Errorf("error creating forwarding stream for port %d -> %d: %v", r.targetPort, r.targetPort, err))
+		return fmt.Errorf("create data stream: %w", err)
+	}
+	data <- dataStream
+
+	message, err := io.ReadAll(errorStream)
+	if err != nil {
+		return fmt.Errorf("read error stream: %w", err)
+	}
+	if len(message) > 0 {
+		return fmt.Errorf("remote port forward failed: %s", message)
+	}
+	return nil
+}
+
+func forwardStreams(ctx context.Context, conn net.Conn, stream io.ReadWriteCloser, remoteError <-chan error) error {
+	localError := make(chan error, 1)
+	remoteDone := make(chan error, 1)
+	go func() {
+		_, err := io.Copy(conn, stream)
+		remoteDone <- err
+	}()
+	go func() {
+		// A local half-close ends only the request. Let the remote side
+		// finish its response before closing the connection.
+		_, err := io.Copy(stream, conn)
+		if closeErr := stream.Close(); err == nil {
+			err = closeErr
+		}
+		if err != nil {
+			localError <- err
+		}
+	}()
+
+	select {
+	case <-ctx.Done():
+		return nil
+	case err := <-remoteDone:
+		return err
+	case err := <-localError:
+		return err
+	case err := <-remoteError:
 		return err
 	}
-
-	localError := make(chan struct{})
-	remoteDone := make(chan struct{})
-
-	go func() {
-		// Copy from the remote side to the local port.
-		if _, err := io.Copy(conn, dataStream); err != nil && !strings.Contains(err.Error(), "use of closed network connection") {
-			runtime.HandleError(fmt.Errorf("error copying from remote stream to local connection: %v", err))
-		}
-
-		// inform the select below that the remote copy is done
-		close(remoteDone)
-	}()
-
-	go func() {
-		// inform server we're not sending any more data after copy unblocks
-		defer dataStream.Close()
-
-		// Copy from the local port to the remote side.
-		if _, err := io.Copy(dataStream, conn); err != nil && !strings.Contains(err.Error(), "use of closed network connection") {
-			runtime.HandleError(fmt.Errorf("error copying from local connection to remote stream: %v", err))
-			// break out of the select below without waiting for the other copy to finish
-			close(localError)
-		}
-	}()
-
-	r.firstConnReceived.Store(true)
-
-	for {
-		select {
-		case <-remoteDone:
-			klog.V(6).Info("Connection closed from remote")
-			return nil
-		case <-localError:
-			klog.V(6).Info("Connection closed due to local error")
-			return nil
-		case err := <-errorChan:
-			if err != nil {
-				runtime.HandleError(err)
-			}
-			klog.Infof("Connection closed due to error stream closed")
-			return nil
-		}
-	}
 }
 
-var _ net.Conn = &conn{}
-
-type conn struct {
-	dataStream httpstream.Stream
+// A 101 response body provides bidirectional I/O but exposes neither the
+// socket addresses nor deadlines. SPDY uses the connection for I/O only.
+type upgradedConn struct {
+	io.ReadWriteCloser
 }
 
-func (c conn) Read(b []byte) (n int, err error) {
-	return c.dataStream.Read(b)
-}
-
-func (c conn) Write(b []byte) (n int, err error) {
-	return c.dataStream.Write(b)
-}
-
-func (c conn) Close() error {
-	return c.dataStream.Close()
-}
-
-func (c conn) LocalAddr() net.Addr {
-	return nil
-}
-
-func (c conn) RemoteAddr() net.Addr {
-	return nil
-}
-
-func (c conn) SetDeadline(t time.Time) error {
-	return errors.New("not implemented")
-}
-
-func (c conn) SetReadDeadline(t time.Time) error {
-	return errors.New("not implemented")
-}
-
-func (c conn) SetWriteDeadline(t time.Time) error {
-	return errors.New("not implemented")
-}
+func (upgradedConn) LocalAddr() net.Addr              { return nil }
+func (upgradedConn) RemoteAddr() net.Addr             { return nil }
+func (upgradedConn) SetDeadline(time.Time) error      { return errors.ErrUnsupported }
+func (upgradedConn) SetReadDeadline(time.Time) error  { return errors.ErrUnsupported }
+func (upgradedConn) SetWriteDeadline(time.Time) error { return errors.ErrUnsupported }

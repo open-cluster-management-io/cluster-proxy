@@ -109,7 +109,7 @@ func main() {
 		healthCheckFuncs...,
 	).WithHubLeaseConfig(cfg, clusterName)
 
-	ctx := context.Background()
+	ctx := ctrl.SetupSignalHandler()
 
 	readiness := &atomic.Value{}
 	readiness.Store(true)
@@ -123,10 +123,11 @@ func main() {
 			common.LabelKeyComponentName+"="+common.ComponentNameProxyServer,
 			8091,
 		)
-		_, err := rr.Listen(ctx)
+		stop, err := rr.Listen(ctx)
 		if err != nil {
 			panic(err)
 		}
+		defer stop()
 	}
 
 	// If the certificates is changed, we need to restart the agent to load the new certificates.
@@ -147,7 +148,7 @@ func main() {
 	})
 
 	klog.Infof("Starting lease updater")
-	leaseUpdater.Start(ctx)
+	go leaseUpdater.Start(ctx)
 	<-ctx.Done()
 }
 
