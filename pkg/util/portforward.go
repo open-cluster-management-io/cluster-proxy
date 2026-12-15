@@ -8,6 +8,8 @@ import (
 	"math/rand"
 	"net"
 	"net/http"
+	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,7 +19,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/runtime"
-	"k8s.io/client-go/kubernetes"
+	coreclient "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/transport/spdy"
 	"k8s.io/klog/v2"
@@ -101,7 +103,7 @@ func (r *roundRobin) Listen(ctx context.Context) (func(), error) {
 				}
 				if conn != nil {
 					go func() {
-						if err := r.handle(conn); err != nil {
+						if err := r.handle(ctx, conn); err != nil {
 							runtime.HandleError(fmt.Errorf("error handling connection: %v", err))
 						}
 					}()
@@ -113,34 +115,49 @@ func (r *roundRobin) Listen(ctx context.Context) (func(), error) {
 
 }
 
-func (r *roundRobin) handle(conn net.Conn) error {
-	klog.V(6).Info("Receiving connection")
+func readyProxyServer(pod *corev1.Pod) bool {
+	return pod.DeletionTimestamp == nil && pod.Status.Phase == corev1.PodRunning &&
+		slices.ContainsFunc(pod.Status.Conditions, func(c corev1.PodCondition) bool {
+			return c.Type == corev1.PodReady && c.Status == corev1.ConditionTrue
+		})
+}
+
+func (r *roundRobin) selectReadyProxyServer(ctx context.Context) (*url.URL, error) {
+	client, err := coreclient.NewForConfig(r.restConfig)
+	if err != nil {
+		return nil, fmt.Errorf("create hub client: %w", err)
+	}
+	pods, err := client.Pods(r.proxyServerNamespace).List(ctx, metav1.ListOptions{
+		LabelSelector: r.podSelector,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list proxy server pods: %w", err)
+	}
+	var candidates []string
+	for i := range pods.Items {
+		if readyProxyServer(&pods.Items[i]) {
+			candidates = append(candidates, pods.Items[i].Name)
+		}
+	}
+	if len(candidates) == 0 {
+		return nil, errors.New("no ready proxy server pods found")
+	}
+
+	pod := candidates[rand.Intn(len(candidates))]
+	klog.Infof("Forwarding to pod %s", pod)
+	return client.RESTClient().Post().Namespace(r.proxyServerNamespace).
+		Resource("pods").Name(pod).SubResource("portforward").URL(), nil
+}
+
+func (r *roundRobin) handle(ctx context.Context, conn net.Conn) error {
+	defer conn.Close()
+	endpoint, err := r.selectReadyProxyServer(ctx)
+	if err != nil {
+		return err
+	}
 	transport, upgrader, err := spdy.RoundTripperFor(r.restConfig)
 	if err != nil {
 		return err
-	}
-	nativeClient, err := kubernetes.NewForConfig(r.restConfig)
-	if err != nil {
-		return err
-	}
-	podList, err := nativeClient.CoreV1().
-		Pods(r.proxyServerNamespace).
-		List(context.TODO(), metav1.ListOptions{
-			LabelSelector: r.podSelector,
-		})
-	if err != nil {
-		return err
-	}
-
-	candidates := make([]*corev1.Pod, 0)
-	for _, pod := range podList.Items {
-		if pod.Status.Phase != corev1.PodRunning {
-			continue
-		}
-		candidates = append(candidates, &pod)
-	}
-	if len(candidates) == 0 {
-		return errors.New("no valid proxy server pod instances found")
 	}
 
 	r.lock.Lock()
@@ -148,17 +165,7 @@ func (r *roundRobin) handle(conn net.Conn) error {
 	r.reqID++
 	r.lock.Unlock()
 
-	podIdx := rand.Intn(len(candidates))
-	pod := candidates[podIdx]
-	klog.Infof("Forwarding to pod %v", pod.Name)
-	req := nativeClient.RESTClient().
-		Post().
-		Prefix("api", "v1").
-		Resource("pods").
-		Namespace(r.proxyServerNamespace).
-		Name(pod.Name).
-		SubResource("portforward")
-	dialer := spdy.NewDialer(upgrader, &http.Client{Transport: transport}, "POST", req.URL())
+	dialer := spdy.NewDialer(upgrader, &http.Client{Transport: transport}, "POST", endpoint)
 	streamConn, _, err := dialer.Dial(PortForwardProtocolV1Name)
 	if err != nil {
 		return err
@@ -221,13 +228,6 @@ func (r *roundRobin) handle(conn net.Conn) error {
 			runtime.HandleError(fmt.Errorf("error copying from local connection to remote stream: %v", err))
 			// break out of the select below without waiting for the other copy to finish
 			close(localError)
-		}
-	}()
-
-	// wait for either a local->remote error or for copying from remote->local to finish
-	defer func() {
-		if err := conn.Close(); err != nil {
-			runtime.HandleError(fmt.Errorf("failed closing port-forwarding connection: %v", err))
 		}
 	}()
 
