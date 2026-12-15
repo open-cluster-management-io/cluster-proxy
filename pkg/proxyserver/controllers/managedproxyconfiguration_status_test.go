@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
-	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -13,16 +12,14 @@ import (
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	proxyv1alpha1 "open-cluster-management.io/cluster-proxy/pkg/apis/proxy/v1alpha1"
 	"open-cluster-management.io/cluster-proxy/pkg/common"
-	"open-cluster-management.io/cluster-proxy/pkg/proxyserver/operator/authentication/selfsigned"
 )
 
 func TestTransientFailurePreservesOnlyTheDeployedGeneration(t *testing.T) {
-	r, config, native := newStatusReconciler(t)
+	r, config, native := newCertificateRolloutReconciler(t)
 	ctx := t.Context()
 	key := client.ObjectKeyFromObject(config)
 	// Earlier releases wrote a True condition without observedGeneration.
@@ -37,7 +34,7 @@ func TestTransientFailurePreservesOnlyTheDeployedGeneration(t *testing.T) {
 
 	refresh := func(reason string, failure error) metav1.Condition {
 		t.Helper()
-		requireNoError(t, r.refreshStatus(ctx, config, reason, failure))
+		requireNoError(t, r.refreshStatus(ctx, config, reason, failure, nil))
 		requireNoError(t, r.Get(ctx, key, config))
 		return statusCondition(t, config, proxyv1alpha1.ConditionTypeProxyServerDeployed)
 	}
@@ -65,7 +62,7 @@ func TestTransientFailurePreservesOnlyTheDeployedGeneration(t *testing.T) {
 }
 
 func TestDeploymentMustMatchTheCurrentConfigurationEvenAfterSuccessfulReconcile(t *testing.T) {
-	r, config, _ := newStatusReconciler(t)
+	r, config, _ := newCertificateRolloutReconciler(t)
 	config.Generation = 2
 	deployment := newProxyServerDeployment(config, r.imagePullPolicy, nil)
 	deployment.Annotations[common.AnnotationKeyConfigurationGeneration] = "1"
@@ -86,26 +83,23 @@ func TestDeploymentMustMatchTheCurrentConfigurationEvenAfterSuccessfulReconcile(
 }
 
 func TestCertificateReadFailureDoesNotBlockOtherConditions(t *testing.T) {
-	r, config, native := newStatusReconciler(t)
+	r, config, native := newCertificateRolloutReconciler(t)
 	ctx := t.Context()
-	secrets := native.CoreV1().Secrets(config.Spec.ProxyServer.Namespace)
-	agent, err := secrets.Get(ctx, "agent-server", metav1.GetOptions{})
+	_, err := r.ensureRotation(ctx, config, "")
 	requireNoError(t, err)
-	agent.Data[corev1.TLSCertKey] = r.SelfSigner.CAData()
-	_, err = secrets.Update(ctx, agent, metav1.UpdateOptions{})
-	requireNoError(t, err)
-
-	readErr := errors.New("proxy secret unavailable")
-	native.PrependReactor("get", "secrets", func(action ktesting.Action) (bool, runtime.Object, error) {
-		if action.(ktesting.GetAction).GetName() == "proxy-server" {
-			return true, nil, readErr
-		}
-		return false, nil, nil
-	})
 	rotationErr := errors.New("cannot rotate certificate")
-	r.newCertRotatorFunc = func(namespace, name string, sans ...string) selfsigned.CertRotation {
-		return dummyRotator{err: rotationErr}
-	}
+	readErr := errors.New("proxy secret unavailable")
+	failedRotation := false
+	native.PrependReactor("get", "secrets", func(action ktesting.Action) (bool, runtime.Object, error) {
+		if action.(ktesting.GetAction).GetName() != "proxy-server" {
+			return false, nil, nil
+		}
+		if !failedRotation {
+			failedRotation = true
+			return true, nil, rotationErr
+		}
+		return true, nil, readErr
+	})
 	key := client.ObjectKeyFromObject(config)
 	_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
 	assert.ErrorIs(t, err, rotationErr)
@@ -118,7 +112,7 @@ func TestCertificateReadFailureDoesNotBlockOtherConditions(t *testing.T) {
 }
 
 func TestUserServerCertificateStatusDistinguishesMissingSecretFromDisabledServer(t *testing.T) {
-	r, config, _ := newStatusReconciler(t)
+	r, config, _ := newCertificateRolloutReconciler(t)
 	ctx := t.Context()
 	key := client.ObjectKeyFromObject(config)
 	config.Spec.UserServer = &proxyv1alpha1.ManagedProxyConfigurationUserServer{}
@@ -127,7 +121,7 @@ func TestUserServerCertificateStatusDistinguishesMissingSecretFromDisabledServer
 		Type: proxyv1alpha1.ConditionTypeUserServerSecretSigned, Status: metav1.ConditionTrue,
 	}}
 	requireNoError(t, r.Status().Update(ctx, config))
-	requireNoError(t, r.refreshStatus(ctx, config, "", nil))
+	requireNoError(t, r.refreshStatus(ctx, config, "", nil, nil))
 	requireNoError(t, r.Get(ctx, key, config))
 	condition := statusCondition(t, config, proxyv1alpha1.ConditionTypeUserServerSecretSigned)
 	assert.Equal(t, metav1.ConditionFalse, condition.Status)
@@ -135,34 +129,25 @@ func TestUserServerCertificateStatusDistinguishesMissingSecretFromDisabledServer
 
 	config.Spec.UserServer = nil
 	requireNoError(t, r.Update(ctx, config))
-	requireNoError(t, r.refreshStatus(ctx, config, "", nil))
+	requireNoError(t, r.refreshStatus(ctx, config, "", nil, nil))
 	requireNoError(t, r.Get(ctx, key, config))
 	assert.Nil(t, meta.FindStatusCondition(config.Status.Conditions, proxyv1alpha1.ConditionTypeUserServerSecretSigned))
 }
 
 func TestReconcileReturnsResourceAndStatusWriteErrors(t *testing.T) {
-	r, config, _ := newStatusReconciler(t)
+	config := newCertificateConfig("east")
+	config.Spec.ProxyServer.Entrypoint.Type = proxyv1alpha1.EntryPointTypePortForward
+	r, native := newCertificateReconciler(t, config)
 	rotationErr := errors.New("rotation failed")
-	r.newCertRotatorFunc = func(namespace, name string, sans ...string) selfsigned.CertRotation {
+	native.PrependReactor("create", "secrets", func(ktesting.Action) (bool, runtime.Object, error) {
 		// A concurrent change makes the controller's status update conflict.
 		config.Annotations = map[string]string{"example.com/changed": "true"}
 		requireNoError(t, r.Update(t.Context(), config))
-		return dummyRotator{err: rotationErr}
-	}
+		return true, nil, rotationErr
+	})
 	_, err := r.Reconcile(t.Context(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(config)})
 	assert.ErrorIs(t, err, rotationErr)
 	assert.True(t, apierrors.IsConflict(err), "expected a status conflict: %v", err)
-}
-
-func newStatusReconciler(t *testing.T) (*ManagedProxyConfigurationReconciler, *proxyv1alpha1.ManagedProxyConfiguration, *kubefake.Clientset) {
-	t.Helper()
-	r, config, native := newCertificateRolloutReconciler(t)
-	requireNoError(t, proxyv1alpha1.AddToScheme(r.Scheme()))
-	config.UID = "test-proxy"
-	r.DeploymentGetter = native.AppsV1()
-	r.Client = fake.NewClientBuilder().WithScheme(r.Scheme()).WithStatusSubresource(config).Build()
-	requireNoError(t, r.Create(t.Context(), config))
-	return r, config, native
 }
 
 func statusCondition(t *testing.T, config *proxyv1alpha1.ManagedProxyConfiguration, conditionType string) metav1.Condition {

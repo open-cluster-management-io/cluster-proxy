@@ -3,7 +3,6 @@ package controllers
 import (
 	"context"
 	"crypto/sha256"
-	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,10 +13,8 @@ import (
 	addonutils "open-cluster-management.io/addon-framework/pkg/utils"
 	proxyv1alpha1 "open-cluster-management.io/cluster-proxy/pkg/apis/proxy/v1alpha1"
 	"open-cluster-management.io/cluster-proxy/pkg/common"
-	"open-cluster-management.io/cluster-proxy/pkg/constant"
 	"open-cluster-management.io/cluster-proxy/pkg/proxyserver/operator/authentication/selfsigned"
 	"open-cluster-management.io/cluster-proxy/pkg/util"
-	"open-cluster-management.io/sdk-go/pkg/certrotation"
 	sdktls "open-cluster-management.io/sdk-go/pkg/tls"
 
 	"github.com/openshift/library-go/pkg/crypto"
@@ -63,27 +60,18 @@ func RegisterClusterManagementAddonReconciler(
 	tlsConfig *sdktls.TLSConfig,
 ) error {
 	r := &ManagedProxyConfigurationReconciler{
-		Client:     mgr.GetClient(),
-		SelfSigner: selfSigner,
-		CAPair:     selfSigner.CA(),
-		newCertRotatorFunc: func(namespace, name string, sans ...string) selfsigned.CertRotation {
-			return &certrotation.TargetRotation{
-				Namespace:      namespace,
-				Name:           name,
-				Validity:       time.Hour * 24 * 180,
-				HostNames:      sans,
-				Lister:         secretInformer.Lister(),
-				Client:         nativeClient.CoreV1(),
-				OwnerReference: ownerReference,
-			}
-		},
-		SecretLister:     secretInformer.Lister(),
-		SecretGetter:     nativeClient.CoreV1(),
-		ServiceGetter:    nativeClient.CoreV1(),
-		DeploymentGetter: nativeClient.AppsV1(),
-		EventRecorder:    events.NewInMemoryRecorder("ClusterManagementAddonReconciler", clock.RealClock{}),
-		imagePullPolicy:  imagePullPolicy,
-		tlsConfig:        tlsConfig,
+		Client:                     mgr.GetClient(),
+		configReader:               mgr.GetAPIReader(),
+		SelfSigner:                 selfSigner,
+		CAPair:                     selfSigner.CA(),
+		configuredCertificateOwner: ownerReference,
+		SecretLister:               secretInformer.Lister(),
+		SecretGetter:               nativeClient.CoreV1(),
+		ServiceGetter:              nativeClient.CoreV1(),
+		DeploymentGetter:           nativeClient.AppsV1(),
+		EventRecorder:              events.NewInMemoryRecorder("ClusterManagementAddonReconciler", clock.RealClock{}),
+		imagePullPolicy:            imagePullPolicy,
+		tlsConfig:                  tlsConfig,
 	}
 	return r.SetupWithManager(mgr, secretInformer.Informer())
 }
@@ -98,13 +86,13 @@ type ManagedProxyConfigurationReconciler struct {
 	ServiceGetter    corev1client.ServicesGetter
 	EventRecorder    events.Recorder
 
-	newCertRotatorFunc func(namespace, name string, sans ...string) selfsigned.CertRotation
-	imagePullPolicy    string
-	tlsConfig          *sdktls.TLSConfig
+	configReader               client.Reader
+	configuredCertificateOwner *metav1.OwnerReference
+	imagePullPolicy            string
+	tlsConfig                  *sdktls.TLSConfig
 }
 
 func (c *ManagedProxyConfigurationReconciler) SetupWithManager(mgr ctrl.Manager, secretInformer ctrlcache.Informer) error {
-	// TODO should add a filter to only watch addon with cluster-proxy name
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&proxyv1alpha1.ManagedProxyConfiguration{}).
 		// Reuse the cert rotation informer instead of creating another cluster-wide Secret cache.
@@ -116,7 +104,7 @@ func (c *ManagedProxyConfigurationReconciler) SetupWithManager(mgr ctrl.Manager,
 }
 
 func managedProxyConfigurationOwnerHandler(scheme *runtime.Scheme, mapper meta.RESTMapper) handler.EventHandler {
-	// The generated resources use non-controller owner references, so match every owner reference.
+	// Include legacy certificates and other resources with non-controller owner references.
 	return handler.EnqueueRequestForOwner(scheme, mapper, &proxyv1alpha1.ManagedProxyConfiguration{})
 }
 
@@ -128,32 +116,52 @@ func (c *ManagedProxyConfigurationReconciler) Reconcile(ctx context.Context, req
 	if err := c.Get(ctx, types.NamespacedName{Name: request.Name}, config); err != nil {
 		return reconcile.Result{}, client.IgnoreNotFound(err)
 	}
+	if !config.DeletionTimestamp.IsZero() {
+		return reconcile.Result{}, nil
+	}
 
-	failureReason, reconcileErr := c.reconcileResources(config)
-	statusErr := c.refreshStatus(ctx, config, failureReason, reconcileErr)
+	certificates, failureReason, reconcileErr := c.reconcileResources(ctx, config)
+	statusErr := c.refreshStatus(ctx, config, failureReason, reconcileErr, certificates)
+	if failureReason == secretConflictReason && statusErr == nil {
+		// Another configuration can release a Secret without triggering our watch.
+		return reconcile.Result{RequeueAfter: time.Minute}, nil
+	}
 	return reconcile.Result{}, errors.Join(reconcileErr, statusErr)
 }
 
-func (c *ManagedProxyConfigurationReconciler) reconcileResources(config *proxyv1alpha1.ManagedProxyConfiguration) (string, error) {
+func (c *ManagedProxyConfigurationReconciler) reconcileResources(ctx context.Context, config *proxyv1alpha1.ManagedProxyConfiguration) ([]metav1.Condition, string, error) {
 	if err := c.ensureBasicResources(config); err != nil {
-		return "ResourcePreparationFailed", err
+		return nil, "ResourcePreparationFailed", err
+	}
+	secrets, err := c.ensureCertificateOwners(ctx, config)
+	if err != nil {
+		return secrets.conflicts, "CertificateRotationFailed", err
 	}
 	entrypoint, err := c.ensureEntrypoint(config)
 	if err != nil {
-		return "EntrypointUnavailable", err
+		return secrets.conflicts, "EntrypointUnavailable", err
 	}
-	if err := c.ensureRotation(config, entrypoint); err != nil {
-		return "CertificateRotationFailed", err
+	certificates, err := c.rotateCertificates(ctx, config, entrypoint, secrets)
+	if err != nil {
+		return certificates, "CertificateRotationFailed", err
+	}
+	for _, condition := range certificates {
+		if condition.Reason == secretConflictReason {
+			return certificates, secretConflictReason, errors.New(condition.Message)
+		}
+		if condition.Status != metav1.ConditionTrue {
+			return certificates, "CertificateRotationFailed", fmt.Errorf("certificate not ready: %s", condition.Type)
+		}
 	}
 
 	modified, err := c.deployProxyServer(config)
 	if err != nil {
-		return "DeploymentFailed", fmt.Errorf("failed to deploy proxy server: %w", err)
+		return certificates, "DeploymentFailed", fmt.Errorf("failed to deploy proxy server: %w", err)
 	}
 	if !modified {
 		klog.Infof("Proxy server resources are up-to-date")
 	}
-	return "", nil
+	return certificates, "", nil
 }
 
 func (c *ManagedProxyConfigurationReconciler) deployProxyServer(config *proxyv1alpha1.ManagedProxyConfiguration) (bool, error) {
@@ -407,103 +415,6 @@ func (c *ManagedProxyConfigurationReconciler) ensureEntrypoint(config *proxyv1al
 		return address, nil
 	}
 	return "", nil
-}
-
-func (c *ManagedProxyConfigurationReconciler) ensureRotation(config *proxyv1alpha1.ManagedProxyConfiguration, entrypoint string) error {
-	var hostNames []string
-	if config.Spec.Authentication.Signer.SelfSigned != nil {
-		hostNames = config.Spec.Authentication.Signer.SelfSigned.AdditionalSANs
-	}
-	sans := append(
-		hostNames,
-		"127.0.0.1",
-		"localhost",
-		config.Spec.ProxyServer.InClusterServiceName+"."+config.Spec.ProxyServer.Namespace,
-		config.Spec.ProxyServer.InClusterServiceName+"."+config.Spec.ProxyServer.Namespace+".svc")
-	if config.Spec.ProxyServer.Entrypoint != nil && config.Spec.ProxyServer.Entrypoint.Type == proxyv1alpha1.EntryPointTypeHostname {
-		sans = append(sans, config.Spec.ProxyServer.Entrypoint.Hostname.Value)
-	}
-
-	if len(entrypoint) > 0 {
-		sans = append(sans, entrypoint)
-	}
-
-	tweakClientCertUsageFunc := func(cert *x509.Certificate) error {
-		cert.ExtKeyUsage = []x509.ExtKeyUsage{
-			x509.ExtKeyUsageClientAuth,
-		}
-		return nil
-	}
-
-	// proxy server cert rotation
-	proxyServerRotator := c.newCertRotatorFunc(
-		config.Spec.ProxyServer.Namespace,
-		config.Spec.Authentication.Dump.Secrets.SigningProxyServerSecretName,
-		sans...)
-	if err := proxyServerRotator.EnsureTargetCertKeyPair(c.CAPair, c.CAPair.Config.Certs); err != nil {
-		return fmt.Errorf("failed to rotate proxy server cert: %w", err)
-	}
-
-	// agent sever cert rotation
-	agentServerRotator := c.newCertRotatorFunc(
-		config.Spec.ProxyServer.Namespace,
-		config.Spec.Authentication.Dump.Secrets.SigningAgentServerSecretName,
-		sans...)
-	if err := agentServerRotator.EnsureTargetCertKeyPair(c.CAPair, c.CAPair.Config.Certs); err != nil {
-		return fmt.Errorf("failed to rotate proxy agent cert: %w", err)
-	}
-
-	// proxy client cert rotation
-	proxyClientRotator := c.newCertRotatorFunc(
-		config.Spec.ProxyServer.Namespace,
-		config.Spec.Authentication.Dump.Secrets.SigningProxyClientSecretName,
-		sans...)
-	if err := proxyClientRotator.EnsureTargetCertKeyPair(c.CAPair, c.CAPair.Config.Certs, tweakClientCertUsageFunc); err != nil {
-		return fmt.Errorf("failed to rotate proxy client cert: %w", err)
-	}
-
-	// user server cert rotation (if configured)
-	if config.Spec.UserServer != nil {
-		userServerSANs := c.buildUserServerSANs(config)
-
-		// User server is always deployed in the same namespace as ProxyServer
-		userServerRotator := c.newCertRotatorFunc(
-			config.Spec.ProxyServer.Namespace,
-			constant.UserServerSecretName,
-			userServerSANs...)
-		if err := userServerRotator.EnsureTargetCertKeyPair(c.CAPair, c.CAPair.Config.Certs); err != nil {
-			return fmt.Errorf("failed to rotate user server cert: %w", err)
-		}
-	}
-
-	return nil
-}
-
-// buildUserServerSANs builds the SANs for user server certificate based on configuration.
-func (c *ManagedProxyConfigurationReconciler) buildUserServerSANs(config *proxyv1alpha1.ManagedProxyConfiguration) []string {
-	userServer := config.Spec.UserServer
-	namespace := config.Spec.ProxyServer.Namespace
-
-	// Base SANs (always included)
-	sans := []string{
-		"127.0.0.1",
-		"localhost",
-	}
-
-	// Add Kubernetes service DNS names with fixed service name
-	sans = append(sans,
-		constant.UserServerServiceName,
-		constant.UserServerServiceName+"."+namespace,
-		constant.UserServerServiceName+"."+namespace+".svc",
-		constant.UserServerServiceName+"."+namespace+".svc.cluster.local",
-	)
-
-	// Add user-specified additional SANs (for external hostnames, etc.)
-	if len(userServer.AdditionalSANs) > 0 {
-		sans = append(sans, userServer.AdditionalSANs...)
-	}
-
-	return sans
 }
 
 func (c *ManagedProxyConfigurationReconciler) ensureBasicResources(config *proxyv1alpha1.ManagedProxyConfiguration) error {

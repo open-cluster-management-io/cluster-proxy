@@ -6,7 +6,6 @@ import (
 	"encoding/pem"
 	"errors"
 	"testing"
-	"time"
 
 	"github.com/openshift/library-go/pkg/operator/events"
 	"github.com/stretchr/testify/assert"
@@ -21,39 +20,22 @@ import (
 	ktesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/utils/clock"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	proxyv1alpha1 "open-cluster-management.io/cluster-proxy/pkg/apis/proxy/v1alpha1"
 	"open-cluster-management.io/cluster-proxy/pkg/common"
 	"open-cluster-management.io/cluster-proxy/pkg/proxyserver/operator/authentication/selfsigned"
-	"open-cluster-management.io/sdk-go/pkg/certrotation"
 )
 
 func TestProxyServerRolloutAfterHostnameCertificateRotation(t *testing.T) {
 	r, config, native := newCertificateRolloutReconciler(t)
-	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
-	r.SecretLister = corev1listers.NewSecretLister(indexer)
-	r.newCertRotatorFunc = func(namespace, name string, sans ...string) selfsigned.CertRotation {
-		return &certrotation.TargetRotation{
-			Namespace: namespace,
-			Name:      name,
-			Validity:  time.Hour * 24,
-			HostNames: sans,
-			Lister:    r.SecretLister,
-			Client:    native.CoreV1(),
-		}
-	}
-	cacheSecrets := func() {
-		secrets, err := native.CoreV1().Secrets(config.Spec.ProxyServer.Namespace).List(context.Background(), metav1.ListOptions{})
-		requireNoError(t, err)
-		for i := range secrets.Items {
-			requireNoError(t, indexer.Update(secrets.Items[i].DeepCopy()))
-		}
-	}
+	ctx := context.Background()
 	// The old controller issued certificates without the load balancer's DNS SAN.
-	requireNoError(t, r.ensureRotation(config, ""))
-	cacheSecrets()
+	_, err := r.ensureRotation(ctx, config, "")
+	requireNoError(t, err)
+	syncCertificateCache(t, r)
 	oldDeployment := newProxyServerDeployment(config, r.imagePullPolicy, nil)
 	created, _, err := r.ensure(config, appsv1.SchemeGroupVersion.WithKind("Deployment"), oldDeployment)
 	requireNoError(t, err)
@@ -71,7 +53,8 @@ func TestProxyServerRolloutAfterHostnameCertificateRotation(t *testing.T) {
 
 	address, err := r.ensureEntrypoint(config)
 	requireNoError(t, err)
-	requireNoError(t, r.ensureRotation(config, address))
+	_, err = r.ensureRotation(ctx, config, address)
+	requireNoError(t, err)
 	for _, name := range []string{
 		config.Spec.Authentication.Dump.Secrets.SigningProxyServerSecretName,
 		config.Spec.Authentication.Dump.Secrets.SigningAgentServerSecretName,
@@ -97,8 +80,9 @@ func TestProxyServerRolloutAfterHostnameCertificateRotation(t *testing.T) {
 	assert.Equal(t, before.Spec.Strategy, after.Spec.Strategy)
 	assert.Equal(t, int64(1), config.Generation)
 
-	cacheSecrets()
-	requireNoError(t, r.ensureRotation(config, address))
+	syncCertificateCache(t, r)
+	_, err = r.ensureRotation(ctx, config, address)
+	requireNoError(t, err)
 	modified, err = r.deployProxyServer(config)
 	requireNoError(t, err)
 	assert.False(t, modified)
@@ -165,9 +149,11 @@ func TestProxyServerRolloutForServingCertificateChanges(t *testing.T) {
 }
 
 func TestDeletedConfigurationIgnoresLateSecretEvents(t *testing.T) {
-	r, config, _ := newCertificateRolloutReconciler(t)
-	requireNoError(t, proxyv1alpha1.AddToScheme(r.Scheme()))
-	result, err := r.Reconcile(t.Context(), reconcile.Request{NamespacedName: types.NamespacedName{Name: config.Name}})
+	ctx := t.Context()
+	config := newCertificateConfig("deleted")
+	r, _ := newCertificateReconciler(t, config)
+	requireNoError(t, r.Delete(ctx, config))
+	result, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(config)})
 	requireNoError(t, err)
 	assert.True(t, result.IsZero())
 }
@@ -216,8 +202,39 @@ func TestProxyServerCertificateReadFailurePreservesDeployment(t *testing.T) {
 
 func newCertificateRolloutReconciler(t *testing.T) (*ManagedProxyConfigurationReconciler, *proxyv1alpha1.ManagedProxyConfiguration, *kubefake.Clientset) {
 	t.Helper()
+	config := newCertificateConfig("cluster-proxy")
+	r, native := newCertificateReconciler(t, config)
+	var objects []runtime.Object
+	for _, name := range []string{"proxy-server", "agent-server"} {
+		objects = append(objects, &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:       config.Spec.ProxyServer.Namespace,
+				Name:            name,
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(config, proxyConfigKind)},
+			},
+			Type: corev1.SecretTypeTLS,
+			Data: map[string][]byte{
+				corev1.TLSCertKey:       []byte(name + " certificate"),
+				corev1.TLSPrivateKeyKey: []byte(name + " key"),
+			},
+		})
+	}
+	objects = append(objects, &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Namespace: config.Spec.ProxyServer.Namespace, Name: "proxy-agent-entrypoint"},
+		Status: corev1.ServiceStatus{LoadBalancer: corev1.LoadBalancerStatus{
+			Ingress: []corev1.LoadBalancerIngress{{Hostname: "proxy.elb.ap-northeast-1.amazonaws.com"}},
+		}},
+	})
+	for _, object := range objects {
+		requireNoError(t, native.Tracker().Add(object))
+	}
+	return r, config, native
+}
+
+func newCertificateConfig(name string) *proxyv1alpha1.ManagedProxyConfiguration {
 	config := newTestConfig(1)
-	config.Name = "cluster-proxy"
+	config.Name = name
+	config.UID = types.UID(name + "-uid")
 	config.Generation = 1
 	config.Spec.ProxyServer.Namespace = "proxy-system"
 	config.Spec.ProxyServer.InClusterServiceName = "proxy-entrypoint"
@@ -232,37 +249,43 @@ func newCertificateRolloutReconciler(t *testing.T) (*ManagedProxyConfigurationRe
 		SigningAgentServerSecretName: "agent-server",
 		SigningProxyClientSecretName: "proxy-client",
 	}
-	var objects []runtime.Object
-	for _, name := range []string{"proxy-server", "agent-server"} {
-		objects = append(objects, &corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{Namespace: config.Spec.ProxyServer.Namespace, Name: name},
-			Data: map[string][]byte{
-				corev1.TLSCertKey:       []byte(name + " certificate"),
-				corev1.TLSPrivateKeyKey: []byte(name + " key"),
-			},
-		})
-	}
-	objects = append(objects, &corev1.Service{
-		ObjectMeta: metav1.ObjectMeta{Namespace: config.Spec.ProxyServer.Namespace, Name: "proxy-agent-entrypoint"},
-		Status: corev1.ServiceStatus{LoadBalancer: corev1.LoadBalancerStatus{
-			Ingress: []corev1.LoadBalancerIngress{{Hostname: "proxy.elb.ap-northeast-1.amazonaws.com"}},
-		}},
-	})
-	native := kubefake.NewClientset(objects...)
+	return config
+}
+
+func newCertificateReconciler(t *testing.T, configs ...client.Object) (*ManagedProxyConfigurationReconciler, *kubefake.Clientset) {
+	t.Helper()
+	native := kubefake.NewClientset()
 	scheme := runtime.NewScheme()
 	requireNoError(t, clientgoscheme.AddToScheme(scheme))
+	requireNoError(t, proxyv1alpha1.AddToScheme(scheme))
 	signer, err := selfsigned.NewGeneratedSelfSigner()
 	requireNoError(t, err)
 	r := &ManagedProxyConfigurationReconciler{
-		Client:          fake.NewClientBuilder().WithScheme(scheme).Build(),
-		SelfSigner:      signer,
-		CAPair:          signer.CA(),
-		SecretGetter:    native.CoreV1(),
-		ServiceGetter:   native.CoreV1(),
-		EventRecorder:   events.NewInMemoryRecorder("certificate-rollout-test", clock.RealClock{}),
-		imagePullPolicy: string(corev1.PullIfNotPresent),
+		Client: fake.NewClientBuilder().WithScheme(scheme).
+			WithStatusSubresource(&proxyv1alpha1.ManagedProxyConfiguration{}).WithObjects(configs...).Build(),
+		SelfSigner:                 signer,
+		CAPair:                     signer.CA(),
+		SecretGetter:               native.CoreV1(),
+		DeploymentGetter:           native.AppsV1(),
+		configuredCertificateOwner: selfsigned.NewOwnerReferenceFromConfig(newCertificateConfig("cluster-proxy")),
+		ServiceGetter:              native.CoreV1(),
+		EventRecorder:              events.NewInMemoryRecorder("certificate-rollout-test", clock.RealClock{}),
+		imagePullPolicy:            string(corev1.PullIfNotPresent),
 	}
-	return r, config, native
+	r.configReader = r.Client
+	syncCertificateCache(t, r)
+	return r, native
+}
+
+func syncCertificateCache(t *testing.T, r *ManagedProxyConfigurationReconciler) {
+	t.Helper()
+	secrets, err := r.SecretGetter.Secrets(metav1.NamespaceAll).List(context.Background(), metav1.ListOptions{})
+	requireNoError(t, err)
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+	for i := range secrets.Items {
+		requireNoError(t, indexer.Add(&secrets.Items[i]))
+	}
+	r.SecretLister = corev1listers.NewSecretLister(indexer)
 }
 
 func getCertificateRolloutDeployment(t *testing.T, r *ManagedProxyConfigurationReconciler, config *proxyv1alpha1.ManagedProxyConfiguration) *appsv1.Deployment {
@@ -277,4 +300,13 @@ func requireNoError(t *testing.T, err error) {
 	if err != nil {
 		t.Fatal(err)
 	}
+}
+
+// Supply the address directly in tests that exercise certificates without a Service.
+func (c *ManagedProxyConfigurationReconciler) ensureRotation(ctx context.Context, config *proxyv1alpha1.ManagedProxyConfiguration, entrypoint string) ([]metav1.Condition, error) {
+	secrets, err := c.ensureCertificateOwners(ctx, config)
+	if err != nil {
+		return secrets.conflicts, err
+	}
+	return c.rotateCertificates(ctx, config, entrypoint, secrets)
 }

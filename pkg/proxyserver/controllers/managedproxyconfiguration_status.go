@@ -2,20 +2,16 @@ package controllers
 
 import (
 	"context"
-	"crypto/x509"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"strconv"
 
-	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	proxyv1alpha1 "open-cluster-management.io/cluster-proxy/pkg/apis/proxy/v1alpha1"
 	"open-cluster-management.io/cluster-proxy/pkg/common"
-	"open-cluster-management.io/cluster-proxy/pkg/constant"
 )
 
 func (c *ManagedProxyConfigurationReconciler) refreshStatus(
@@ -23,6 +19,7 @@ func (c *ManagedProxyConfigurationReconciler) refreshStatus(
 	config *proxyv1alpha1.ManagedProxyConfiguration,
 	failureReason string,
 	reconcileErr error,
+	certificateConditions []metav1.Condition,
 ) error {
 	updated := config.DeepCopy()
 	changed := updated.Status.LastObservedGeneration != config.Generation
@@ -43,13 +40,16 @@ func (c *ManagedProxyConfigurationReconciler) refreshStatus(
 	}
 
 	setCondition(c.deploymentCondition(ctx, config, failureReason, reconcileErr))
-	namespace := config.Spec.ProxyServer.Namespace
-	secrets := config.Spec.Authentication.Dump.Secrets
-	setCondition(c.certificateCondition(ctx, namespace, secrets.SigningProxyServerSecretName, proxyv1alpha1.ConditionTypeProxyServerSecretSigned))
-	setCondition(c.certificateCondition(ctx, namespace, secrets.SigningAgentServerSecretName, proxyv1alpha1.ConditionTypeAgentServerSecretSigned))
-	if config.Spec.UserServer != nil {
-		setCondition(c.certificateCondition(ctx, namespace, constant.UserServerSecretName, proxyv1alpha1.ConditionTypeUserServerSecretSigned))
-	} else if meta.RemoveStatusCondition(conditions, proxyv1alpha1.ConditionTypeUserServerSecretSigned) {
+	for _, target := range certificateTargets(config, "") {
+		// A valid certificate can belong to another configuration. Keep the
+		// rotation result, including conflicts, and read only unobserved targets.
+		if observed := meta.FindStatusCondition(certificateConditions, target.conditionType); observed != nil {
+			setCondition(*observed, nil)
+		} else {
+			setCondition(c.certificateCondition(ctx, config, target))
+		}
+	}
+	if config.Spec.UserServer == nil && meta.RemoveStatusCondition(conditions, proxyv1alpha1.ConditionTypeUserServerSecretSigned) {
 		changed = true
 	}
 
@@ -124,25 +124,25 @@ func previouslyDeployed(config *proxyv1alpha1.ManagedProxyConfiguration) bool {
 	return generation == 0 || generation == config.Generation
 }
 
-func (c *ManagedProxyConfigurationReconciler) certificateCondition(ctx context.Context, namespace, name, conditionType string) (metav1.Condition, error) {
-	condition := metav1.Condition{Type: conditionType, Status: metav1.ConditionFalse, Reason: "NotYetSigned"}
-	secret, err := c.SecretGetter.Secrets(namespace).Get(ctx, name, metav1.GetOptions{})
+func (c *ManagedProxyConfigurationReconciler) certificateCondition(ctx context.Context, config *proxyv1alpha1.ManagedProxyConfiguration, target certificateTarget) (metav1.Condition, error) {
+	namespace := config.Spec.ProxyServer.Namespace
+	condition := metav1.Condition{Type: target.conditionType, Status: metav1.ConditionFalse, Reason: "NotYetSigned"}
+	secret, err := c.SecretGetter.Secrets(namespace).Get(ctx, target.secretName, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		return condition, nil
 	}
 	if err != nil {
 		condition.Status = metav1.ConditionUnknown
 		condition.Reason = "SecretReadFailed"
-		condition.Message = fmt.Sprintf("Failed to read Secret %s/%s", namespace, name)
+		condition.Message = fmt.Sprintf("Failed to read Secret %s/%s", namespace, target.secretName)
 		return condition, err
 	}
 
-	block, _ := pem.Decode(secret.Data[corev1.TLSCertKey])
-	if block == nil {
-		return condition, nil
+	if conflict := c.certificateOwnerConflict(secret, config); conflict != "" {
+		return target.conflict(namespace, conflict), nil
 	}
-	cert, err := x509.ParseCertificate(block.Bytes)
-	if err != nil {
+	cert := target.certificateForUsage(secret)
+	if cert == nil {
 		return condition, nil
 	}
 	condition.Status = metav1.ConditionTrue
