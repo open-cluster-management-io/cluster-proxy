@@ -2,27 +2,22 @@
 package config
 
 import (
+	"cmp"
 	"strings"
 
 	addonv1beta1 "open-cluster-management.io/api/addon/v1beta1"
 	proxyv1alpha1 "open-cluster-management.io/cluster-proxy/pkg/apis/proxy/v1alpha1"
-
-	"k8s.io/klog/v2"
 )
 
-// AgentImageName is the image of the spoke addon agent.
-// Can be override via "--agent-image-name" on the hub addon manager.
+// AgentImageName overrides the image for addon-agent and service-proxy.
+// The manager's --agent-image-name flag defaults to the build-time value.
+// If AgentImageName is empty, both containers follow spec.proxyAgent.image.
 var AgentImageName string
 
 var DefaultAddonInstallNamespace = "open-cluster-management-cluster-proxy"
 
-func GetParsedAgentImage(defaultAgentImageName string) (string, string, string, error) {
-	if len(AgentImageName) == 0 {
-		klog.InfoS("AgentImageName is not set, use default value", "defaultAgentImageName", defaultAgentImageName)
-		AgentImageName = defaultAgentImageName
-	}
-
-	return ParseImage(AgentImageName)
+func GetParsedAgentImage(defaultImage string) (string, string, string, error) {
+	return ParseImage(cmp.Or(AgentImageName, defaultImage))
 }
 
 func ParseImage(imageName string) (string, string, string, error) {
