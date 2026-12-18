@@ -11,6 +11,8 @@ import (
 	"testing"
 
 	certutil "k8s.io/client-go/util/cert"
+
+	"open-cluster-management.io/cluster-proxy/pkg/utils"
 )
 
 func TestNewServiceProxy_DefaultValues(t *testing.T) {
@@ -35,13 +37,12 @@ func TestLoadRootCAs(t *testing.T) {
 	}))
 
 	tests := []struct {
-		name                 string
-		rootCA               []byte
-		additionalCA         []byte
-		additionalCAMissing  bool
-		additionalCAIsDir    bool
-		wantErr              bool
-		wantAdditionalLoaded bool
+		name                string
+		rootCA              []byte
+		additionalCA        []byte
+		additionalCAMissing bool
+		additionalCAIsDir   bool
+		wantErr             bool
 	}{
 		{
 			name:   "root CA only",
@@ -53,10 +54,9 @@ func TestLoadRootCAs(t *testing.T) {
 			additionalCAMissing: true,
 		},
 		{
-			name:                 "additional CA is loaded",
-			rootCA:               caPEM,
-			additionalCA:         additionalCAPEM,
-			wantAdditionalLoaded: true,
+			name:         "additional CA is loaded",
+			rootCA:       caPEM,
+			additionalCA: additionalCAPEM,
 		},
 		{
 			name:              "unreadable additional CA file is rejected",
@@ -97,7 +97,7 @@ func TestLoadRootCAs(t *testing.T) {
 				}
 			}
 
-			rootCAs, additionalCALoaded, err := loadRootCAs(rootCAFile, additionalCAFile)
+			rootCAs, err := loadRootCAs(rootCAFile, additionalCAFile, os.ReadFile)
 			if tt.wantErr {
 				if err == nil {
 					t.Fatal("expected an error, got nil")
@@ -114,8 +114,53 @@ func TestLoadRootCAs(t *testing.T) {
 			if !rootCAs.Equal(wantPool) {
 				t.Fatal("root CA pool does not contain the expected certificates")
 			}
-			if additionalCALoaded != tt.wantAdditionalLoaded {
-				t.Fatalf("expected additionalCALoaded=%v, got %v", tt.wantAdditionalLoaded, additionalCALoaded)
+		})
+	}
+}
+
+func TestServiceCAReloadTracksOptionalConfigMap(t *testing.T) {
+	ca1, ca2 := newTestCAPEM(t), newTestCAPEM(t)
+	for _, tc := range []struct {
+		name          string
+		before, after []byte
+		changed       bool
+	}{
+		{"created", nil, ca1, true},
+		{"reordered", slices.Concat(ca1, ca2), slices.Concat(ca2, ca1), false},
+		{"removed", ca1, nil, true},
+		{"replaced", ca1, ca2, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			root := filepath.Join(dir, "ca.crt")
+			additional := filepath.Join(dir, "service-ca.crt")
+			if err := os.WriteFile(root, newTestCAPEM(t), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if tc.before != nil {
+				if err := os.WriteFile(additional, tc.before, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			files := utils.FileSnapshot{}
+			roots, err := loadRootCAs(root, additional, files.ReadFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.after == nil {
+				if err := os.Remove(additional); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.WriteFile(additional, tc.after, 0600); err != nil {
+				t.Fatal(err)
+			}
+			s := &serviceProxy{additionalServiceCA: additional, rootCAs: roots}
+			changed, err := s.configChanged(nil, root)
+			if err != nil || changed != tc.changed {
+				t.Fatalf("configChanged = %v, %v, want %v, nil", changed, err, tc.changed)
+			}
+			if changed, err := files.Changed(); !changed && err == nil {
+				t.Fatal("did not detect a file replacement during validation")
 			}
 		})
 	}

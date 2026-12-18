@@ -18,12 +18,8 @@ import (
 	certutil "k8s.io/client-go/util/cert"
 	"k8s.io/klog/v2"
 
-	"sigs.k8s.io/controller-runtime/pkg/healthz"
-
-	addonutils "open-cluster-management.io/addon-framework/pkg/utils"
 	"open-cluster-management.io/cluster-proxy/pkg/constant"
 	"open-cluster-management.io/cluster-proxy/pkg/utils"
-	sdktls "open-cluster-management.io/sdk-go/pkg/tls"
 )
 
 func NewServiceProxyCommand() *cobra.Command {
@@ -136,34 +132,17 @@ func (s *serviceProxy) Run(ctx context.Context) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	var err error
-	customChecks := []healthz.Checker{}
-	providerConfigFiles := s.authProviderConfigFiles()
-	configFiles := make([]string, 0, 3+len(providerConfigFiles))
-	configFiles = append(configFiles, s.cert, s.key, rootCAFile)
-	configFiles = append(configFiles, providerConfigFiles...)
-	cc, err := addonutils.NewConfigChecker("cert", configFiles...)
-	if err != nil {
-		return err
-	}
-	customChecks = append(customChecks, cc.Check)
-
 	if err := s.validate(); err != nil {
 		return err
 	}
 
-	rootCAs, additionalCALoaded, err := loadRootCAs(rootCAFile, s.additionalServiceCA)
+	files, err := s.snapshotConfig(rootCAFile)
 	if err != nil {
 		return err
 	}
-	s.rootCAs = rootCAs
-	if additionalCALoaded {
-		// add configchecker into http probes when additional-service-ca is provided
-		cc, err := addonutils.NewConfigChecker("additional-service-ca", s.additionalServiceCA)
-		if err != nil {
-			return err
-		}
-		customChecks = append(customChecks, cc.Check)
+	s.rootCAs, err = loadRootCAs(rootCAFile, s.additionalServiceCA, os.ReadFile)
+	if err != nil {
+		return err
 	}
 
 	s.proxyTransport = s.newProxyTransport()
@@ -192,25 +171,15 @@ func (s *serviceProxy) Run(ctx context.Context) error {
 		return err
 	}
 
-	sdkTLSConfig, err := sdktls.StartTLSConfigMapWatcher(runCtx, s.managedClusterKubeClient, s.podNamespace, func() {
-		klog.Info("TLS ConfigMap changed, shutting down gracefully for restart")
-		cancel()
-	})
+	tlsConfig, err := utils.StartProxyConfigWatcher(runCtx, cancel, s.managedClusterKubeClient, s.podNamespace,
+		func() (bool, error) { return s.configChanged(files, rootCAFile) },
+		func() (utils.FileSnapshot, error) { return s.validateConfig(rootCAFile) },
+	)
 	if err != nil {
-		return fmt.Errorf("failed to start TLS ConfigMap watcher: %w", err)
-	}
-	klog.Infof("TLS config loaded: minVersion=%s, ciphersuites=%s, groups=%s", sdktls.VersionToString(sdkTLSConfig.MinVersion),
-		sdktls.CipherSuitesToString(sdkTLSConfig.CipherSuites), sdktls.GroupsToString(sdkTLSConfig.Groups))
-
-	tlsConfig := &tls.Config{
-		MinVersion:   sdkTLSConfig.MinVersion,
-		CipherSuites: sdkTLSConfig.CipherSuites,
-		// Named groups from the TLS profile; nil when unconfigured, in which
-		// case Go's default group preferences apply.
-		CurvePreferences: sdkTLSConfig.Groups,
+		return err
 	}
 
-	healthServer := utils.NewHealthProbeServer(":8000", customChecks...)
+	healthServer := utils.NewHealthProbeServer(":8000")
 	publicServer := utils.NewProxyHTTPServer(fmt.Sprintf(":%d", constant.ServiceProxyPort), tlsConfig, s)
 
 	klog.Infof("starting service proxy HTTPS server on %d and health server on 8000", constant.ServiceProxyPort)
@@ -224,36 +193,71 @@ func (s *serviceProxy) Run(ctx context.Context) error {
 	)
 }
 
-// loadRootCAs builds the root CA pool from the apiserver CA and, when
-// configured and present, the additional service CA. The returned bool
-// reports whether the additional service CA was loaded.
-func loadRootCAs(rootCAFile, additionalServiceCA string) (*x509.CertPool, bool, error) {
-	// ca for accessing apiserver
-	rootCAs, err := certutil.NewPool(rootCAFile)
+func (s *serviceProxy) snapshotConfig(rootCAFile string) (utils.FileSnapshot, error) {
+	paths := append([]string{rootCAFile}, s.authProviderConfigFiles()...)
+	return utils.SnapshotProxyFiles(s.cert, s.key, paths...)
+}
+
+func (s *serviceProxy) configChanged(files utils.FileSnapshot, rootCAFile string) (bool, error) {
+	if changed, err := files.Changed(); changed || err != nil || s.additionalServiceCA == "" {
+		return changed, err
+	}
+	// The optional ConfigMap can be created or deleted after startup.
+	roots, err := loadRootCAs(rootCAFile, s.additionalServiceCA, os.ReadFile)
 	if err != nil {
-		return nil, false, err
+		return false, err
+	}
+	return !roots.Equal(s.rootCAs), nil
+}
+
+func (s *serviceProxy) validateConfig(rootCAFile string) (utils.FileSnapshot, error) {
+	files, err := s.snapshotConfig(rootCAFile)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := loadRootCAs(rootCAFile, s.additionalServiceCA, files.ReadFile); err != nil {
+		return nil, err
+	}
+	for _, factory := range s.authProviderFactories {
+		validator, ok := factory.(authProviderConfigValidator)
+		if !ok || !factory.enabled() {
+			continue
+		}
+		if err := validator.validateConfigFiles(files, s.authProviderDependencies()); err != nil {
+			return nil, err
+		}
+	}
+	return files, nil
+}
+
+func loadRootCAs(rootCAFile, additionalServiceCA string, readFile func(string) ([]byte, error)) (*x509.CertPool, error) {
+	rootPEM, err := readFile(rootCAFile)
+	if err != nil {
+		return nil, err
+	}
+	rootCAs, err := certutil.NewPoolFromBytes(rootPEM)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse API server CA %s: %w", rootCAFile, err)
 	}
 
-	// ca for accessing additional services
 	if additionalServiceCA == "" {
-		return rootCAs, false, nil
+		return rootCAs, nil
 	}
-	additionalCAPem, err := os.ReadFile(additionalServiceCA)
+	additionalPEM, err := readFile(additionalServiceCA)
 	if os.IsNotExist(err) {
-		klog.Infof("additional-service-ca file not found: %s", additionalServiceCA)
-		return rootCAs, false, nil
+		return rootCAs, nil
 	}
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
-	additionalCerts, err := certutil.ParseCertsPEM(additionalCAPem)
+	additionalCerts, err := certutil.ParseCertsPEM(additionalPEM)
 	if err != nil {
-		return nil, false, fmt.Errorf("failed to parse additional service CA %s: %w", additionalServiceCA, err)
+		return nil, fmt.Errorf("failed to parse additional service CA %s: %w", additionalServiceCA, err)
 	}
 	for _, cert := range additionalCerts {
 		rootCAs.AddCert(cert)
 	}
-	return rootCAs, true, nil
+	return rootCAs, nil
 }
 
 func (s *serviceProxy) ServeHTTP(wr http.ResponseWriter, req *http.Request) {
