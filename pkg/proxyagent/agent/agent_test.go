@@ -449,6 +449,21 @@ func TestNewAgentAddon(t *testing.T) {
 			},
 		},
 		{
+			name:    "omitted entrypoint connects to the in-cluster Service",
+			cluster: newCluster(clusterName, true),
+			addon:   newAddonWithDeploymentConfig(),
+			managedProxyConfig: func() *proxyv1alpha1.ManagedProxyConfiguration {
+				config := newManagedProxyConfig(managedProxyConfigName, "")
+				config.Spec.ProxyServer.Entrypoint = nil
+				config.Spec.ProxyServer.InClusterServiceName = "proxy-entrypoint"
+				return config
+			}(),
+			addOndDeploymentConfigs: []runtime.Object{newAddOnDeploymentConfigWithVariables(addOndDeployConfigName, clusterName)},
+			verifyManifests: func(t *testing.T, manifests []runtime.Object) {
+				assertProxyServerEndpoint(t, manifests, "proxy-entrypoint.test", "8091")
+			},
+		},
+		{
 			name:    "hostname proxy server ",
 			cluster: newCluster(clusterName, true),
 			addon: func() *addonv1beta1.ManagedClusterAddOn {
@@ -1730,6 +1745,15 @@ func getKubeAPIServerExternalNameService(manifests []runtime.Object, clusterName
 	}
 
 	return nil
+}
+
+func assertProxyServerEndpoint(t *testing.T, manifests []runtime.Object, host, port string) {
+	t.Helper()
+	agent := getDeploymentContainer(getAgentDeployment(manifests), "proxy-agent")
+	if assert.NotNil(t, agent) {
+		assert.Contains(t, agent.Args, "--proxy-server-host="+host)
+		assert.Contains(t, agent.Args, "--proxy-server-port="+port)
+	}
 }
 
 func getProxyServerHost(deploy *appsv1.Deployment) string {
