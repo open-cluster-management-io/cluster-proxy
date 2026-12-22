@@ -184,6 +184,13 @@ func TestEnsureUpdatesRenderedServiceWithoutGenerationChange(t *testing.T) {
 	assert.Nil(t, desired.Spec.IPFamilyPolicy)
 }
 
+func TestOmittedEntrypointNeedsNoLoadBalancer(t *testing.T) {
+	r := &ManagedProxyConfigurationReconciler{}
+	address, err := r.ensureEntrypoint(newTestConfig(1))
+	requireNoError(t, err)
+	assert.Empty(t, address)
+}
+
 func TestEnsureEntrypointLoadBalancerAddress(t *testing.T) {
 	testcases := []struct {
 		name        string
