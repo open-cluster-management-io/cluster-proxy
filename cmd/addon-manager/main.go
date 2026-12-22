@@ -30,6 +30,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
@@ -200,6 +201,8 @@ func main() {
 		nativeInformer.Core().V1().Secrets(),
 		imagePullPolicy,
 		ownerRef,
+		podNamespace,
+		types.NamespacedName{Namespace: signerSecretNamespace, Name: signerSecretName},
 		sdkTLSConfig,
 	); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "ClusterManagementAddonReconciler")
