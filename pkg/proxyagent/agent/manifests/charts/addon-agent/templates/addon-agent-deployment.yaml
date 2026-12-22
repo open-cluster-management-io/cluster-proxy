@@ -1,3 +1,7 @@
+{{- $portForward := has "--enable-port-forward-proxy=true" .Values.addonAgentArgs }}
+{{- if and $portForward (ne (toString .Values.serviceEntryPointPort) "8091") }}
+  {{- fail (printf "PortForward requires port 8091, got %v (check entrypoint.port and serviceEntryPointPort)" .Values.serviceEntryPointPort) }}
+{{- end }}
 {{- $clusterProxyImage := include "cluster-proxy-common.clusterProxyImage" . }}
 {{- $proxyAgentImage := include "cluster-proxy-common.proxyAgentImageOrDefault" . }}
 apiVersion: apps/v1
