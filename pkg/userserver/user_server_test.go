@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -44,6 +46,46 @@ func (t *dialingTunnel) Done() <-chan struct{} {
 }
 
 var _ konnectivity.Tunnel = (*dialingTunnel)(nil)
+
+func TestUserServerWaitsForValidClientCredentials(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name string, data []byte) string {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	cert, key, err := certutil.GenerateSelfSignedCertKey("proxy.example.org", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientCert, clientKey, err := certutil.GenerateSelfSignedCertKey("client.example.org", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := newUserServer()
+	server.serverCert, server.serverKey = write("server.crt", cert), write("server.key", key)
+	server.proxyCACertPath = write("ca.crt", cert)
+	server.serviceProxyCACertPath = server.proxyCACertPath
+	server.proxyCertPath, server.proxyKeyPath = write("client.crt", clientCert), write("client.key", key)
+	if _, err := server.validateConfig(); err == nil {
+		t.Fatal("accepted a mismatched proxy client key")
+	}
+	write("client.key", clientKey)
+	files, err := server.validateConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	write("ca.crt", []byte("invalid"))
+	if changed, err := files.Changed(); err != nil || !changed {
+		t.Fatalf("CA change after validation: changed=%v, err=%v", changed, err)
+	}
+	if _, err := server.validateConfig(); err == nil {
+		t.Fatal("accepted an invalid proxy CA")
+	}
+}
 
 func TestCachedTransportSettings(t *testing.T) {
 	server := newUserServer()

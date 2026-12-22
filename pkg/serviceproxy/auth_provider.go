@@ -10,6 +10,8 @@ import (
 	"k8s.io/apiserver/pkg/authentication/user"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/klog/v2"
+
+	"open-cluster-management.io/cluster-proxy/pkg/utils"
 )
 
 type authProvider interface {
@@ -43,6 +45,10 @@ type authProviderFactory interface {
 	// Disabled providers return no files.
 	configFiles() []string
 	build(context.Context, authProviderDependencies) (authProvider, error)
+}
+
+type authProviderConfigValidator interface {
+	validateConfigFiles(utils.FileSnapshot, authProviderDependencies) error
 }
 
 type authProviderFactoryLogger interface {
