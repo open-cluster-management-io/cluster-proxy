@@ -40,6 +40,7 @@ import (
 
 	cpv1alpha2 "sigs.k8s.io/cluster-inventory-api/apis/v1alpha2"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
@@ -54,6 +55,7 @@ import (
 	"open-cluster-management.io/cluster-proxy/pkg/proxyagent/agent"
 	"open-cluster-management.io/cluster-proxy/pkg/proxyserver/controllers"
 	"open-cluster-management.io/cluster-proxy/pkg/proxyserver/operator/authentication/selfsigned"
+	"open-cluster-management.io/cluster-proxy/pkg/utils"
 	sdktls "open-cluster-management.io/sdk-go/pkg/tls"
 	//+kubebuilder:scaffold:imports
 )
@@ -206,7 +208,13 @@ func main() {
 		os.Exit(1)
 	}
 
+	readiness := &utils.ControllerReadiness{
+		Cache:         mgr.GetCache(),
+		Watched:       []client.Object{&proxyv1alpha1.ManagedProxyConfiguration{}},
+		SecretsSynced: nativeInformer.Core().V1().Secrets().Informer().HasSynced,
+	}
 	if features.FeatureGates.Enabled(features.ClusterProfile) {
+		readiness.Watched = append(readiness.Watched, &cpv1alpha2.ClusterProfile{})
 		setupLog.Info("ClusterProfile feature gate is enabled")
 		if err := controllers.SetupClusterProfileReconciler(mgr); err != nil {
 			setupLog.Error(err, "unable to create controller", "controller", "ClusterProfileReconciler")
@@ -219,7 +227,11 @@ func main() {
 		setupLog.Error(err, "unable to set up health check")
 		os.Exit(1)
 	}
-	if err := mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
+	if err := mgr.Add(readiness); err != nil {
+		setupLog.Error(err, "unable to register controller cache sync")
+		os.Exit(1)
+	}
+	if err := mgr.AddReadyzCheck("caches", readiness.Check(ctx)); err != nil {
 		setupLog.Error(err, "unable to set up ready check")
 		os.Exit(1)
 	}

@@ -17,6 +17,7 @@ import (
 	"open-cluster-management.io/cluster-proxy/pkg/constant"
 	"open-cluster-management.io/cluster-proxy/pkg/proxyserver/operator/authentication/selfsigned"
 	"open-cluster-management.io/cluster-proxy/pkg/util"
+	"open-cluster-management.io/cluster-proxy/pkg/utils"
 	"open-cluster-management.io/sdk-go/pkg/certrotation"
 	sdktls "open-cluster-management.io/sdk-go/pkg/tls"
 
@@ -114,7 +115,7 @@ func (c *ManagedProxyConfigurationReconciler) SetupWithManager(mgr ctrl.Manager,
 			Informer: secretInformer,
 			Handler:  managedProxyConfigurationOwnerHandler(mgr.GetScheme(), mgr.GetRESTMapper()),
 		}).
-		Complete(c)
+		Complete(utils.AfterSecretSync(secretInformer, c))
 }
 
 func managedProxyConfigurationOwnerHandler(scheme *runtime.Scheme, mapper meta.RESTMapper) handler.EventHandler {
