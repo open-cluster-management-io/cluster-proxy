@@ -10,6 +10,7 @@ on:
 env:
   GITHUB_REF: ${{ github.ref }}
   CHART_NAME: "cluster-proxy"
+  IMAGE_REPOSITORY: quay.io/open-cluster-management/cluster-proxy
 
 jobs:
   env:
@@ -39,6 +40,9 @@ jobs:
     name: images
     runs-on: ubuntu-latest
     needs: [env]
+    outputs:
+      amd64_digest: ${{ steps.publish.outputs.amd64_digest }}
+      arm64_digest: ${{ steps.publish.outputs.arm64_digest }}
     strategy:
       matrix:
         arch: [amd64, arm64]
@@ -57,34 +61,94 @@ jobs:
         run: go install github.com/openshift/imagebuilder/cmd/imagebuilder@v1.2.3
       - name: pull base image
         run: docker pull registry.access.redhat.com/ubi8/ubi-minimal:latest --platform=linux/${{ matrix.arch }}
-      - name: images
+      - &login-to-quay
+        name: log in to Quay
+        env:
+          DOCKER_USER: ${{ secrets.DOCKER_USER }}
+          DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
+        run: echo "$DOCKER_PASSWORD" | docker login quay.io --username "$DOCKER_USER" --password-stdin
+      - name: build and push image
+        id: publish
+        env:
+          IMAGE_TAG: ${{ needs.env.outputs.RELEASE_VERSION }}-${{ matrix.arch }}
         run: |
-          IMAGE_TAG=${{ needs.env.outputs.RELEASE_VERSION }}-${{ matrix.arch }} \
-          IMAGE_BUILD_EXTRA_FLAGS="--platform linux/${{ matrix.arch }}" \
+          IMAGE_BUILD_EXTRA_FLAGS="--platform linux/${{ matrix.arch }} --push --metadata-file $RUNNER_TEMP/image.json" \
             make images
-      - name: push
-        run: |
-          echo ${{ secrets.DOCKER_PASSWORD }} | docker login quay.io --username ${{ secrets.DOCKER_USER }} --password-stdin
-          docker push quay.io/open-cluster-management/cluster-proxy:${{ needs.env.outputs.RELEASE_VERSION }}-${{ matrix.arch }}
+          digest=$(jq -er '."containerimage.digest"' "$RUNNER_TEMP/image.json")
+          echo "${{ matrix.arch }}_digest=$digest" >> "$GITHUB_OUTPUT"
+
   image-manifest:
     name: image manifest
     runs-on: ubuntu-latest
     needs: [env, images]
+    outputs:
+      digest: ${{ steps.publish.outputs.digest }}
     steps:
+      - *login-to-quay
       - name: publish multi-platform image
+        id: publish
         env:
-          IMAGE: quay.io/open-cluster-management/cluster-proxy:${{ needs.env.outputs.RELEASE_VERSION }}
-          DOCKER_USER: ${{ secrets.DOCKER_USER }}
-          DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
+          IMAGE_TAG: ${{ needs.env.outputs.RELEASE_VERSION }}
+          AMD64_DIGEST: ${{ needs.images.outputs.amd64_digest }}
+          ARM64_DIGEST: ${{ needs.images.outputs.arm64_digest }}
         run: |
-          echo "$DOCKER_PASSWORD" | docker login quay.io --username "$DOCKER_USER" --password-stdin
-          docker buildx imagetools create --tag "$IMAGE" \
-            "${IMAGE}-amd64" \
-            "${IMAGE}-arm64"
+          docker buildx imagetools create --tag "$IMAGE_REPOSITORY:$IMAGE_TAG" \
+            --metadata-file "$RUNNER_TEMP/index.json" \
+            "$IMAGE_REPOSITORY@$AMD64_DIGEST" \
+            "$IMAGE_REPOSITORY@$ARM64_DIGEST"
+          digest=$(jq -er '."containerimage.descriptor".digest' "$RUNNER_TEMP/index.json")
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+  sbom:
+    name: attest SBOM (${{ matrix.sbom_name }})
+    runs-on: ubuntu-latest
+    needs: [env, images, image-manifest]
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - sbom_name: ${{ needs.env.outputs.RELEASE_VERSION }}-amd64
+            platform: linux/amd64
+            digest: ${{ needs.images.outputs.amd64_digest }}
+          - sbom_name: ${{ needs.env.outputs.RELEASE_VERSION }}-arm64
+            platform: linux/arm64
+            digest: ${{ needs.images.outputs.arm64_digest }}
+          # Syft scans one platform at a time, so attest both scans against the same index digest.
+          - sbom_name: ${{ needs.env.outputs.RELEASE_VERSION }}-index-amd64
+            platform: linux/amd64
+            digest: ${{ needs.image-manifest.outputs.digest }}
+          - sbom_name: ${{ needs.env.outputs.RELEASE_VERSION }}-index-arm64
+            platform: linux/arm64
+            digest: ${{ needs.image-manifest.outputs.digest }}
+    steps:
+      - name: generate SPDX SBOM
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        env:
+          SYFT_PLATFORM: ${{ matrix.platform }}
+        with:
+          image: ${{ env.IMAGE_REPOSITORY }}@${{ matrix.digest }}
+          format: spdx-json
+          output-file: sbom.spdx.json
+          artifact-name: cluster-proxy-${{ matrix.sbom_name }}.spdx.json
+          upload-release-assets: false
+      - *login-to-quay
+      - name: attest SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE_REPOSITORY }}
+          subject-digest: ${{ matrix.digest }}
+          sbom-path: sbom.spdx.json
+          push-to-registry: true
+          create-storage-record: false
+
   release:
     name: release
     runs-on: ubuntu-latest
-    needs: [env, image-manifest]
+    needs: [env, sbom]
     permissions:
       contents: write
     steps:
