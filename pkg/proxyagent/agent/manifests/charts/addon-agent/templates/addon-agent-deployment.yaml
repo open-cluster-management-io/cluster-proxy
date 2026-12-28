@@ -68,7 +68,7 @@ spec:
             - --agent-cert=/etc/tls/tls.crt
             - --agent-key=/etc/tls/tls.key
             {{- range .Values.additionalProxyAgentArgs }}
-            - {{ . }}
+            - {{ . | quote }}
             {{- end }}
           securityContext:
             allowPrivilegeEscalation: false
@@ -124,7 +124,7 @@ spec:
           args:
             - --v=2
             {{- range .Values.addonAgentArgs }}
-            - {{ . }}
+            - {{ . | quote }}
             {{- end }}
           securityContext:
             allowPrivilegeEscalation: false
@@ -209,7 +209,7 @@ spec:
             {{- end }}
           {{- end }}
             {{- range .Values.additionalServiceProxyArgs }}
-            - {{ . }}
+            - {{ . | quote }}
             {{- end }}
             {{- /* rendered last so a per-spoke AddOnDeploymentConfig value wins over
                    the same flag set hub-wide via additionalServiceProxyArgs */}}
