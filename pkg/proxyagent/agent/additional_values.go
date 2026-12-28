@@ -43,26 +43,22 @@ func GetClusterProxyAdditionalValueFunc(
 			return nil, err
 		}
 
-		// get image of proxy-agent(cluster-proxy-addon)
-		clusterProxyAddonImage, err := utils.OverrideImageByAnnotation(cluster.GetAnnotations(), proxyConfig.Spec.ProxyAgent.Image)
+		annotations := cluster.GetAnnotations()
+		proxyAgentImage, err := utils.OverrideImageByAnnotation(annotations, proxyConfig.Spec.ProxyAgent.Image)
 		if err != nil {
 			return nil, err
 		}
 
-		// get image of agent-addon(cluster-proxy)
-		var clusterProxyImage string
-		if len(config.AgentImageName) == 0 {
-			clusterProxyImage = clusterProxyAddonImage
-		} else {
-			clusterProxyImage = config.AgentImageName
+		// The fallback already includes the cluster's registry mirror.
+		addonAgentImage := proxyAgentImage
+		if override := config.AgentImageName; override != "" {
+			addonAgentImage, err = utils.OverrideImageByAnnotation(annotations, override)
+			if err != nil {
+				return nil, err
+			}
 		}
 
-		clusterProxyImage, err = utils.OverrideImageByAnnotation(cluster.GetAnnotations(), clusterProxyImage)
-		if err != nil {
-			return nil, err
-		}
-
-		registry, image, tag, err := config.ParseImage(clusterProxyImage)
+		registry, image, tag, err := config.ParseImage(addonAgentImage)
 		if err != nil {
 			return nil, err
 		}
@@ -71,7 +67,7 @@ func GetClusterProxyAdditionalValueFunc(
 			"registry":        registry,
 			"image":           image,
 			"tag":             tag,
-			"proxyAgentImage": clusterProxyAddonImage,
+			"proxyAgentImage": proxyAgentImage,
 			"networkPolicies": map[string]interface{}{
 				"enabled": enableNetworkPolicies,
 			},

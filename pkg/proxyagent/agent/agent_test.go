@@ -43,6 +43,7 @@ import (
 	fakeaddon "open-cluster-management.io/api/client/addon/clientset/versioned/fake"
 	clusterv1 "open-cluster-management.io/api/cluster/v1"
 	proxyv1alpha1 "open-cluster-management.io/cluster-proxy/pkg/apis/proxy/v1alpha1"
+	"open-cluster-management.io/cluster-proxy/pkg/config"
 	"open-cluster-management.io/cluster-proxy/pkg/proxyserver/operator/authentication/selfsigned"
 )
 
@@ -1119,17 +1120,7 @@ func TestNewAgentAddon(t *testing.T) {
 
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			// add service-proxy secret into kubeObjects
-			c.kubeObjs = append(c.kubeObjs, &corev1.Secret{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "cluster-proxy-service-proxy-server-cert",
-					Namespace: "test",
-				},
-				Data: map[string][]byte{
-					"tls.crt": []byte("testcrt"),
-					"tls.key": []byte("testkey"),
-				},
-			})
+			c.kubeObjs = append(c.kubeObjs, newServiceProxyServerSecret())
 
 			fakeKubeClient := fakekube.NewSimpleClientset(c.kubeObjs...)
 			var fakeRuntimeClient runtimeclient.Client
@@ -1161,6 +1152,88 @@ func TestNewAgentAddon(t *testing.T) {
 			assertPodSecurityContext(t, getAgentDeployment(manifests))
 			c.verifyManifests(t, manifests)
 		})
+	}
+}
+
+func TestAgentImagesAfterProxyConfigurationUpdate(t *testing.T) {
+	const (
+		proxyV1 = "mirror.example.org/agent:v1"
+		proxyV2 = "mirror.example.org/agent:v2"
+	)
+
+	t.Run("follow the proxy image through one mirror", func(t *testing.T) {
+		before, after := renderAgentImageUpdate(t, "")
+		assertAgentImages(t, before, proxyV1, proxyV1)
+		assertAgentImages(t, after, proxyV2, proxyV2)
+	})
+
+	t.Run("keep the mirrored override", func(t *testing.T) {
+		const addonImage = "mirror.example.org/addon:stable"
+		before, after := renderAgentImageUpdate(t, "example.org/addon:stable")
+		assertAgentImages(t, before, proxyV1, addonImage)
+		assertAgentImages(t, after, proxyV2, addonImage)
+	})
+}
+
+func renderAgentImageUpdate(t *testing.T, override string) (before, after *appsv1.Deployment) {
+	t.Helper()
+	original := config.AgentImageName
+	t.Cleanup(func() { config.AgentImageName = original })
+	config.AgentImageName = override
+
+	cluster := newCluster("cluster", true)
+	// A second pass over the same image would redirect it to second.example.org.
+	cluster.Annotations = map[string]string{
+		clusterv1.ClusterImageRegistriesAnnotationKey: `{"registries":[
+			{"source":"example.org","mirror":"mirror.example.org"},
+			{"source":"mirror.example.org","mirror":"second.example.org"}
+		]}`,
+	}
+	addon := newAddOn("open-cluster-management-cluster-proxy", cluster.Name)
+	addon.Status.ConfigReferences = []addonv1beta1.ConfigReference{
+		newManagedProxyConfigReference(ManagedClusterConfigurationName),
+	}
+
+	proxyConfig := newManagedProxyConfig(ManagedClusterConfigurationName, proxyv1alpha1.EntryPointTypePortForward)
+	proxyConfig.Spec.ProxyAgent.Image = "example.org/agent:v1"
+	client := fakeruntime.NewClientBuilder().WithObjects(proxyConfig).Build()
+	agentAddon, err := NewAgentAddon(
+		&fakeSelfSigner{t: t}, "test", client,
+		fakekube.NewSimpleClientset(newServiceProxyServerSecret()),
+		true, true, false, fakeaddon.NewSimpleClientset(),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	render := func() *appsv1.Deployment {
+		t.Helper()
+		manifests, err := agentAddon.Manifests(t.Context(), cluster, addon.DeepCopy())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return getAgentDeployment(manifests)
+	}
+
+	before = render()
+	proxyConfig.Spec.ProxyAgent.Image = "example.org/agent:v2"
+	if err := client.Update(t.Context(), proxyConfig); err != nil {
+		t.Fatal(err)
+	}
+	return before, render()
+}
+
+func assertAgentImages(t *testing.T, deployment *appsv1.Deployment, proxyImage, addonImage string) {
+	t.Helper()
+	for name, want := range map[string]string{
+		"proxy-agent":   proxyImage,
+		"addon-agent":   addonImage,
+		"service-proxy": addonImage,
+	} {
+		container := getDeploymentContainer(deployment, name)
+		if assert.NotNil(t, container, name) {
+			assert.Equal(t, want, container.Image, name)
+		}
 	}
 }
 
@@ -1284,10 +1357,7 @@ func TestImpersonationRBACConfiguration(t *testing.T) {
 				&fakeSelfSigner{t: t},
 				"test",
 				fakeruntime.NewClientBuilder().WithObjects(proxyConfig).Build(),
-				fakekube.NewSimpleClientset(&corev1.Secret{
-					ObjectMeta: metav1.ObjectMeta{Name: "cluster-proxy-service-proxy-server-cert", Namespace: "test"},
-					Data:       map[string][]byte{"tls.crt": []byte("testcrt"), "tls.key": []byte("testkey")},
-				}),
+				fakekube.NewSimpleClientset(newServiceProxyServerSecret()),
 				true,
 				test.enableServiceProxy,
 				false,
@@ -1598,6 +1668,13 @@ func newLoadBalancerService(ingress string) *corev1.Service {
 		svc.Status.LoadBalancer.Ingress = []corev1.LoadBalancerIngress{{IP: ingress}}
 	}
 	return svc
+}
+
+func newServiceProxyServerSecret() *corev1.Secret {
+	return &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "cluster-proxy-service-proxy-server-cert", Namespace: "test"},
+		Data:       map[string][]byte{"tls.crt": []byte("testcrt"), "tls.key": []byte("testkey")},
+	}
 }
 
 func newAgentClientSecret() *corev1.Secret {
