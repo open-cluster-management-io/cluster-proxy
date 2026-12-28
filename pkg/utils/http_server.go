@@ -64,8 +64,8 @@ type HealthProbeServer struct {
 }
 
 // NewHealthProbeServer creates separate liveness and readiness endpoints.
-// Readiness only represents whether the proxy is accepting new traffic; the
-// existing config checks remain on the liveness endpoint.
+// Custom checks run on /healthz. The /readyz endpoint reports whether the
+// proxy is accepting new traffic.
 func NewHealthProbeServer(healthProbeBindAddress string, customChecks ...healthz.Checker) *HealthProbeServer {
 	healthServer := &HealthProbeServer{}
 	healthServer.ready.Store(true)

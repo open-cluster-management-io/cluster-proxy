@@ -2,12 +2,18 @@ package serviceproxy
 
 import (
 	"net/http"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 
 	"github.com/spf13/cobra"
+	"github.com/stretchr/testify/assert"
 	authenticationv1 "k8s.io/api/authentication/v1"
 	"k8s.io/apiserver/pkg/authentication/user"
+	"k8s.io/client-go/tools/clientcmd"
+	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
+	certutil "k8s.io/client-go/util/cert"
 )
 
 func TestHubAuthProviderFactoryFlags(t *testing.T) {
@@ -36,6 +42,92 @@ func TestHubAuthProviderFactoryFlags(t *testing.T) {
 	if got, want := factory.configFiles(), []string{"/var/run/secrets/hub/kubeconfig"}; !slices.Equal(got, want) {
 		t.Fatalf("config files = %v, want %v", got, want)
 	}
+}
+
+func TestHubConfigValidationBeforeRestart(t *testing.T) {
+	cert, key, err := certutil.GenerateSelfSignedCertKey("hub.example.com", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, otherKey, err := certutil.GenerateSelfSignedCertKey("other.example.com", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := writeTestHubKubeConfig(t)
+	dir := filepath.Dir(path)
+	original, err := clientcmd.LoadFromFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func(t *testing.T, name string, data []byte) string {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	root := write(t, "root.crt", newTestCAPEM(t))
+	s := newServiceProxy()
+	s.cert, s.key = write(t, "server.crt", cert), write(t, "server.key", key)
+	factory := &hubAuthProviderFactory{enableImpersonation: true, kubeConfig: path}
+	s.authProviderFactories = []authProviderFactory{factory}
+
+	t.Run("invalid server", func(t *testing.T) {
+		config := original.DeepCopy()
+		config.Clusters["hub"].Server = "https://hub.example.com:bad"
+		assert.NoError(t, clientcmd.WriteToFile(*config, path))
+		_, err := s.validateConfig(root)
+		assert.Error(t, err)
+		_, err = factory.build(t.Context(), s.authProviderDependencies())
+		assert.Error(t, err)
+		factory.enableImpersonation = false
+		t.Cleanup(func() { factory.enableImpersonation = true })
+		_, err = s.validateConfig(root)
+		assert.NoError(t, err)
+	})
+
+	t.Run("embedded client certificate", func(t *testing.T) {
+		config := original.DeepCopy()
+		auth := &clientcmdapi.AuthInfo{ClientCertificateData: cert, ClientKeyData: otherKey}
+		config.AuthInfos["hub"] = auth
+		assert.NoError(t, clientcmd.WriteToFile(*config, path))
+		_, err := s.validateConfig(root)
+		assert.ErrorContains(t, err, "private key does not match")
+		auth.ClientKeyData = key
+		assert.NoError(t, clientcmd.WriteToFile(*config, path))
+		_, err = s.validateConfig(root)
+		assert.NoError(t, err)
+	})
+
+	t.Run("relative file references rotate without triggering a restart", func(t *testing.T) {
+		config := original.DeepCopy()
+		config.AuthInfos["hub"] = &clientcmdapi.AuthInfo{ClientCertificate: "tls.crt", ClientKey: "tls.key"}
+		config.Clusters["hub"].CertificateAuthority = "ca.crt"
+		assert.NoError(t, clientcmd.WriteToFile(*config, path))
+		ca := newTestCAPEM(t)
+		write(t, "ca.crt", ca)
+		write(t, "tls.crt", cert)
+		write(t, "tls.key", otherKey)
+		initial, err := s.snapshotConfig(root)
+		assert.NoError(t, err)
+		_, err = s.validateConfig(root)
+		assert.ErrorContains(t, err, "private key does not match")
+		write(t, "tls.key", key)
+		files, err := s.validateConfig(root)
+		assert.NoError(t, err)
+
+		for name, data := range map[string][]byte{"tls.crt": cert, "tls.key": key, "ca.crt": ca} {
+			write(t, name, []byte("rotated"))
+			changed, err := files.Changed()
+			assert.NoError(t, err)
+			assert.True(t, changed, "missed change to %s during validation", name)
+			changed, err = initial.Changed()
+			assert.NoError(t, err)
+			assert.False(t, changed, "%s alone should not trigger a restart", name)
+			write(t, name, data)
+		}
+	})
 }
 
 func TestHubAuthProviderApplyIdentity_RegularUser(t *testing.T) {

@@ -2,6 +2,7 @@ package serviceproxy
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"net/http"
 	"strings"
@@ -10,7 +11,10 @@ import (
 	"k8s.io/apiserver/pkg/authentication/authenticator"
 	"k8s.io/apiserver/pkg/authentication/user"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
+
+	"open-cluster-management.io/cluster-proxy/pkg/utils"
 )
 
 const hubAuthProviderID authProviderID = "hub"
@@ -67,7 +71,7 @@ func (f *hubAuthProviderFactory) configFiles() []string {
 	return []string{f.kubeConfig}
 }
 
-func (f *hubAuthProviderFactory) build(_ context.Context, dependencies authProviderDependencies) (authProvider, error) {
+func (f *hubAuthProviderFactory) clientConfig(dependencies authProviderDependencies) (*rest.Config, error) {
 	hubConfig, err := clientcmd.BuildConfigFromFlags("", f.kubeConfig)
 	if err != nil {
 		return nil, err
@@ -75,6 +79,43 @@ func (f *hubAuthProviderFactory) build(_ context.Context, dependencies authProvi
 	hubConfig.QPS = dependencies.kubeClientQPS
 	hubConfig.Burst = dependencies.kubeClientBurst
 
+	return hubConfig, nil
+}
+
+func (f *hubAuthProviderFactory) validateConfigFiles(files utils.FileSnapshot, dependencies authProviderDependencies) error {
+	cfg, err := f.clientConfig(dependencies)
+	if err != nil {
+		return err
+	}
+
+	// client-go defers file-backed key pair errors until the first handshake.
+	// Resolve the files only for validation so the live client can still rotate.
+	if err := rest.LoadTLSFiles(cfg); err != nil {
+		return err
+	}
+	if err := files.Record(cfg.CAFile, cfg.CAData); err != nil {
+		return err
+	}
+	if err := files.Record(cfg.CertFile, cfg.CertData); err != nil {
+		return err
+	}
+	if err := files.Record(cfg.KeyFile, cfg.KeyData); err != nil {
+		return err
+	}
+	if cfg.CertFile != "" || cfg.KeyFile != "" {
+		if _, err := tls.X509KeyPair(cfg.CertData, cfg.KeyData); err != nil {
+			return fmt.Errorf("load hub client key pair: %w", err)
+		}
+	}
+	_, err = kubernetes.NewForConfig(cfg)
+	return err
+}
+
+func (f *hubAuthProviderFactory) build(_ context.Context, dependencies authProviderDependencies) (authProvider, error) {
+	hubConfig, err := f.clientConfig(dependencies)
+	if err != nil {
+		return nil, err
+	}
 	hubKubeClient, err := kubernetes.NewForConfig(hubConfig)
 	if err != nil {
 		return nil, err

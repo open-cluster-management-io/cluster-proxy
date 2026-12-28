@@ -709,9 +709,16 @@ implementation therefore favors the standard `http.Server.Shutdown` lifecycle
 over custom TCP connection tracking. The minimum drain duration is included in
 the overall timeout rather than added to it.
 
-On a TLS configuration change, the affected container completes this shutdown
-flow and exits. The kubelet then restarts that container in the existing Pod so
-it loads the new configuration.
+Both proxies check mounted configuration files every 10 seconds and watch the
+`ocm-tls-profile` ConfigMap. Before draining, they validate the replacement
+configuration and check that it stayed unchanged during validation. For example,
+if a new serving certificate arrives before its matching key, the proxy keeps
+serving with the loaded certificate and retries. Once validation succeeds, the
+proxy drains and exits. The kubelet restarts the container in the existing Pod.
+
+When `--additional-service-ca` is set, `service-proxy` also detects the creation
+or removal of the optional CA file. It restarts only if the set of trusted
+certificates changes or another watched setting changes.
 
 The `user-server` and `service-proxy` subcommands accept `--drain-timeout` and
 `--min-drain-duration`. Both values must be non-negative, and the minimum
