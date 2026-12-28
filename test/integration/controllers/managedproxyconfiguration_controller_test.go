@@ -11,23 +11,28 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/rand"
 
 	proxyv1alpha1 "open-cluster-management.io/cluster-proxy/pkg/apis/proxy/v1alpha1"
 	"open-cluster-management.io/cluster-proxy/pkg/common"
 )
 
 var _ = Describe("ManagedProxyConfigurationReconciler Test", func() {
-	var config *proxyv1alpha1.ManagedProxyConfiguration
-
+	var (
+		config               *proxyv1alpha1.ManagedProxyConfiguration
+		proxyServerNamespace string
+	)
 	const (
-		proxyServerNamespace = "open-cluster-management-proxy"
-		configName           = "cluster-proxy-config"
-		timeout              = time.Second * 30
-		interval             = time.Second * 1
+		configName = "cluster-proxy-config"
+		timeout    = time.Second * 30
+		interval   = time.Second * 1
 	)
 
 	BeforeEach(func() {
+		// envtest does not garbage-collect the previous configuration's dependents.
+		proxyServerNamespace = "cluster-proxy-" + rand.String(8)
 		config = &proxyv1alpha1.ManagedProxyConfiguration{
 			ObjectMeta: metav1.ObjectMeta{
 				Name: configName,
@@ -68,23 +73,79 @@ var _ = Describe("ManagedProxyConfigurationReconciler Test", func() {
 		Expect(err).ToNot(HaveOccurred())
 	})
 
+	waitForDeployment := func(status metav1.ConditionStatus, reason string) *proxyv1alpha1.ManagedProxyConfiguration {
+		GinkgoHelper()
+		current := &proxyv1alpha1.ManagedProxyConfiguration{}
+		Eventually(func(g Gomega) {
+			g.Expect(ctrlClient.Get(ctx, client.ObjectKeyFromObject(config), current)).To(Succeed())
+			g.Expect(current.UID).To(Equal(config.UID))
+			g.Expect(current.Generation).To(Equal(config.Generation))
+			condition := meta.FindStatusCondition(current.Status.Conditions, proxyv1alpha1.ConditionTypeProxyServerDeployed)
+			g.Expect(condition).NotTo(BeNil())
+			g.Expect(condition.ObservedGeneration).To(Equal(current.Generation))
+			g.Expect(condition.Status).To(Equal(status))
+			g.Expect(condition.Reason).To(Equal(reason))
+		}, 3*timeout, interval).Should(Succeed())
+		return current
+	}
+
 	Context("Deploy proxy server", func() {
+		It("waits for the previous owner's Deployment to disappear before creating its own", func() {
+			waitForDeployment(metav1.ConditionTrue, "SuccessfullyDeployed")
+			deployments := kubeClient.AppsV1().Deployments(proxyServerNamespace)
+			previous, err := deployments.Get(ctx, configName, metav1.GetOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(ctrlClient.Delete(ctx, config)).To(Succeed())
+
+			config = &proxyv1alpha1.ManagedProxyConfiguration{
+				ObjectMeta: metav1.ObjectMeta{Name: configName},
+				Spec:       config.Spec,
+			}
+			config.Spec.ProxyServer.Image = "cluster-proxy:replacement"
+			Expect(ctrlClient.Create(ctx, config)).To(Succeed())
+			waitForDeployment(metav1.ConditionFalse, "DeploymentOwnershipMismatch")
+			unchanged, err := deployments.Get(ctx, configName, metav1.GetOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(unchanged.ResourceVersion).To(Equal(previous.ResourceVersion))
+
+			// Simulate garbage collection. No change to the configuration should be necessary.
+			Expect(deployments.Delete(ctx, configName, metav1.DeleteOptions{})).To(Succeed())
+			waitForDeployment(metav1.ConditionTrue, "SuccessfullyDeployed")
+			replacement, err := deployments.Get(ctx, configName, metav1.GetOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(replacement.OwnerReferences[0].UID).To(Equal(config.UID))
+			Expect(replacement.Spec.Template.Spec.Containers[0].Image).To(Equal(config.Spec.ProxyServer.Image))
+		})
+
+		It("reports a deployment failure and the newly signed certificate after the address becomes available", func() {
+			config = waitForDeployment(metav1.ConditionTrue, "SuccessfullyDeployed")
+			config.Spec.UserServer = &proxyv1alpha1.ManagedProxyConfigurationUserServer{}
+			config.Spec.ProxyServer.Entrypoint = &proxyv1alpha1.ManagedProxyConfigurationProxyServerEntrypoint{
+				Type:                proxyv1alpha1.EntryPointTypeLoadBalancerService,
+				LoadBalancerService: &proxyv1alpha1.EntryPointLoadBalancerService{Name: "proxy-lb"},
+			}
+			// This is accepted by the configuration CRD but rejected by the Deployment API.
+			config.Spec.ProxyServer.Replicas = -1
+			Expect(ctrlClient.Update(ctx, config)).To(Succeed())
+			config = waitForDeployment(metav1.ConditionFalse, "EntrypointUnavailable")
+			Expect(meta.IsStatusConditionFalse(config.Status.Conditions, proxyv1alpha1.ConditionTypeUserServerSecretSigned)).To(BeTrue())
+
+			services := kubeClient.CoreV1().Services(proxyServerNamespace)
+			svc, err := services.Get(ctx, "proxy-lb", metav1.GetOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			svc.Status.LoadBalancer.Ingress = []corev1.LoadBalancerIngress{{Hostname: "proxy.example.com"}}
+			_, err = services.UpdateStatus(ctx, svc, metav1.UpdateOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			config = waitForDeployment(metav1.ConditionFalse, "DeploymentFailed")
+			Expect(meta.IsStatusConditionTrue(config.Status.Conditions, proxyv1alpha1.ConditionTypeUserServerSecretSigned)).To(BeTrue())
+
+			config.Spec.ProxyServer.Replicas = 1
+			Expect(ctrlClient.Update(ctx, config)).To(Succeed())
+			waitForDeployment(metav1.ConditionTrue, "SuccessfullyDeployed")
+		})
+
 		It("Should have a proxy server deployed correctly with default config", func() {
-			// Wait for reconcile done
-			Eventually(func() error {
-				var err error
-				currentConfig := &proxyv1alpha1.ManagedProxyConfiguration{}
-				err = ctrlClient.Get(ctx, client.ObjectKeyFromObject(config), currentConfig)
-				if err != nil {
-					return err
-				}
-				for _, c := range currentConfig.Status.Conditions {
-					if c.Type == proxyv1alpha1.ConditionTypeProxyServerDeployed && corev1.ConditionStatus(c.Status) == corev1.ConditionTrue {
-						return nil
-					}
-				}
-				return fmt.Errorf("managedproxy not ready")
-			}, 3*timeout, 3*interval).Should(Succeed())
+			waitForDeployment(metav1.ConditionTrue, "SuccessfullyDeployed")
 
 			Eventually(func() error {
 				_, err := kubeClient.CoreV1().Namespaces().Get(ctx, proxyServerNamespace, metav1.GetOptions{})

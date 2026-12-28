@@ -5,7 +5,7 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/json"
-	"encoding/pem"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -22,10 +22,8 @@ import (
 
 	"github.com/openshift/library-go/pkg/crypto"
 	"github.com/openshift/library-go/pkg/operator/events"
-	"github.com/pkg/errors"
 
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -131,60 +129,31 @@ func (c *ManagedProxyConfigurationReconciler) Reconcile(ctx context.Context, req
 		return reconcile.Result{}, client.IgnoreNotFound(err)
 	}
 
-	// ensure mandatory resources
-	if err := c.ensureBasicResources(config); err != nil {
-		return reconcile.Result{}, err
-	}
-
-	// ensure entrypoint
-	entrypoint, err := c.ensureEntrypoint(config)
-	if err != nil {
-		return reconcile.Result{}, err
-	}
-
-	// ensure proxy-server cert rotation.
-	// at an interval of 10 hrs which is the default resync period of controller-runtime's informer.
-	if err := c.ensureRotation(config, entrypoint); err != nil {
-		return reconcile.Result{}, err
-	}
-
-	// deploying central proxy server instances into the hub cluster.
-	isModified, err := c.deployProxyServer(config)
-	if err != nil {
-		return reconcile.Result{}, errors.Wrapf(err, "fails to deploy proxy server")
-	}
-	if !isModified {
-		klog.Infof("Proxy server resources are up-to-date")
-	}
-
-	// refreshing status
-	if err := c.refreshStatus(isModified, config); err != nil {
-		return reconcile.Result{}, err
-	}
-	return reconcile.Result{}, nil
+	failureReason, reconcileErr := c.reconcileResources(config)
+	statusErr := c.refreshStatus(ctx, config, failureReason, reconcileErr)
+	return reconcile.Result{}, errors.Join(reconcileErr, statusErr)
 }
 
-func (c *ManagedProxyConfigurationReconciler) refreshStatus(isModified bool, config *proxyv1alpha1.ManagedProxyConfiguration) error {
-	currentState, err := c.getCurrentState(isModified, config)
+func (c *ManagedProxyConfigurationReconciler) reconcileResources(config *proxyv1alpha1.ManagedProxyConfiguration) (string, error) {
+	if err := c.ensureBasicResources(config); err != nil {
+		return "ResourcePreparationFailed", err
+	}
+	entrypoint, err := c.ensureEntrypoint(config)
 	if err != nil {
-		return err
+		return "EntrypointUnavailable", err
 	}
-	expectingStatus := proxyv1alpha1.ManagedProxyConfigurationStatus{}
-	expectingStatus.LastObservedGeneration = config.Generation
-	expectingStatus.Conditions = c.getConditions(currentState)
-	currentStatus := config.Status.DeepCopy()
-	for i := range currentStatus.Conditions {
-		currentStatus.Conditions[i].LastTransitionTime = metav1.Time{}
+	if err := c.ensureRotation(config, entrypoint); err != nil {
+		return "CertificateRotationFailed", err
 	}
-	if !isModified && equality.Semantic.DeepEqual(&expectingStatus, currentStatus) {
-		return nil
+
+	modified, err := c.deployProxyServer(config)
+	if err != nil {
+		return "DeploymentFailed", fmt.Errorf("failed to deploy proxy server: %w", err)
 	}
-	editingConfig := config.DeepCopy()
-	for _, cond := range expectingStatus.Conditions {
-		expectingCondition := cond
-		meta.SetStatusCondition(&editingConfig.Status.Conditions, expectingCondition)
+	if !modified {
+		klog.Infof("Proxy server resources are up-to-date")
 	}
-	return c.Client.Status().Update(context.TODO(), editingConfig)
+	return "", nil
 }
 
 func (c *ManagedProxyConfigurationReconciler) deployProxyServer(config *proxyv1alpha1.ManagedProxyConfiguration) (bool, error) {
@@ -219,7 +188,7 @@ func (c *ManagedProxyConfigurationReconciler) deployProxyServer(config *proxyv1a
 		}
 		gvk := gvks[0]
 
-		created, updated, err := c.ensure(config.Generation, gvk, resource)
+		created, updated, err := c.ensure(config, gvk, resource)
 		if err != nil {
 			return false, err
 		}
@@ -256,7 +225,7 @@ func (c *ManagedProxyConfigurationReconciler) proxyServerCertificateHash(config 
 		// Rotation writes through this client; the informer may still contain the previous certificate.
 		secret, err := c.SecretGetter.Secrets(namespace).Get(context.TODO(), name, metav1.GetOptions{})
 		if err != nil {
-			return "", errors.Wrapf(err, "failed to get serving certificate secret %q/%q", namespace, name)
+			return "", fmt.Errorf("failed to get serving certificate secret %q/%q: %w", namespace, name, err)
 		}
 		for _, key := range []string{corev1.TLSCertKey, corev1.TLSPrivateKeyKey} {
 			if len(secret.Data[key]) == 0 {
@@ -267,99 +236,93 @@ func (c *ManagedProxyConfigurationReconciler) proxyServerCertificateHash(config 
 	}
 	data, err := json.Marshal(certificateData)
 	if err != nil {
-		return "", errors.Wrap(err, "failed to encode proxy-server certificates")
+		return "", fmt.Errorf("failed to encode proxy-server certificates: %w", err)
 	}
 	return fmt.Sprintf("%x", sha256.Sum256(data)), nil
 }
 
-func (c *ManagedProxyConfigurationReconciler) ensure(incomingGeneration int64, gvk schema.GroupVersionKind, resource client.Object) (bool, bool, error) {
+func (c *ManagedProxyConfigurationReconciler) ensure(config *proxyv1alpha1.ManagedProxyConfiguration, gvk schema.GroupVersionKind, resource client.Object) (bool, bool, error) {
 	// hashing the rendered resource so that operator-side changes are applied even when the
 	// generation is unchanged. metadata is excluded to keep the hash stable on the retry below.
 	renderedHash, err := renderedResourceHash(resource)
 	if err != nil {
-		return false, false, errors.Wrapf(err, "failed hashing rendered resource kind: %s", gvk.Kind)
+		return false, false, fmt.Errorf("failed hashing rendered resource kind: %s: %w", gvk.Kind, err)
 	}
 
-	// appending a label to all the applied resources so that they can always be
-	// updated upon the configuration changes.
 	annotations := resource.GetAnnotations()
 	if annotations == nil {
 		annotations = make(map[string]string)
 	}
-	annotations[common.AnnotationKeyConfigurationGeneration] = strconv.Itoa(int(incomingGeneration))
+	annotations[common.AnnotationKeyConfigurationGeneration] = strconv.FormatInt(config.Generation, 10)
 	annotations[common.AnnotationKeyRenderedHash] = renderedHash
 	resource.SetAnnotations(annotations)
 
-	created := false
-	updated := false
-	// create if it doesn't exist
 	current := &unstructured.Unstructured{}
 	current.SetGroupVersionKind(gvk)
-	if err := c.Get(
-		context.TODO(),
-		types.NamespacedName{
-			Namespace: resource.GetNamespace(),
-			Name:      resource.GetName(),
-		}, current); err != nil {
-		if !apierrors.IsNotFound(err) {
-			return false, false, errors.Wrapf(err,
-				"failed to get resource kind: %s, namespace: %s, name %s",
-				gvk.Kind,
-				resource.GetNamespace(),
-				resource.GetName(),
-			)
-		}
-		// if not found, then create
+	key := client.ObjectKeyFromObject(resource)
+	err = c.Get(context.TODO(), key, current)
+	if apierrors.IsNotFound(err) {
+		// If a concurrent create wins, retry with a fresh read before considering an update.
 		if err := c.Create(context.TODO(), resource); err != nil {
-			if !apierrors.IsAlreadyExists(err) {
-				return false, false, errors.Wrapf(err,
-					"failed to create resource kind: %s, namespace: %s, name %s",
-					gvk.Kind,
-					resource.GetNamespace(),
-					resource.GetName(),
-				)
-			}
-		} else {
-			created = true
+			return false, false, fmt.Errorf("failed to create %s %s: %w", gvk.Kind, key, err)
+		}
+		return true, false, nil
+	}
+	if err != nil {
+		return false, false, fmt.Errorf("failed to get %s %s: %w", gvk.Kind, key, err)
+	}
+
+	if gvk.Group == "apps" && gvk.Kind == "Deployment" {
+		if err := checkDeploymentOwner(current, config); err != nil {
+			return false, false, err
+		}
+		if current.GetDeletionTimestamp() != nil {
+			return false, false, fmt.Errorf("deployment %s is being deleted", key)
 		}
 	}
 
 	currentAnnotations := current.GetAnnotations()
-	var currentGeneration = 0
+	var currentGeneration int64
 	if len(currentAnnotations[common.AnnotationKeyConfigurationGeneration]) > 0 {
-		currentGeneration, err = strconv.Atoi(currentAnnotations[common.AnnotationKeyConfigurationGeneration])
+		currentGeneration, err = strconv.ParseInt(currentAnnotations[common.AnnotationKeyConfigurationGeneration], 10, 64)
 		if err != nil {
-			return false, false, errors.Wrapf(err, "failed reading current generation for %v", gvk.Kind)
+			return false, false, fmt.Errorf("failed reading current generation for %v: %w", gvk.Kind, err)
 		}
 	}
 	// update if generation bumped, TLS config changed or the rendered manifest changed
 	tlsHashChanged := annotations[common.AnnotationKeyTLSConfigHash] !=
 		currentAnnotations[common.AnnotationKeyTLSConfigHash]
 	renderedHashChanged := renderedHash != currentAnnotations[common.AnnotationKeyRenderedHash]
-	if !created && (int(incomingGeneration) > currentGeneration || tlsHashChanged || renderedHashChanged) {
-		resourceToUpdate := resource
-		if gvk.Group == "" && gvk.Kind == "Service" {
-			resourceToUpdate, err = serviceForUpdate(resource, current)
-			if err != nil {
-				return false, false, errors.Wrap(err, "failed preparing Service update")
-			}
-		}
-
-		resourceToUpdate.SetResourceVersion(current.GetResourceVersion())
-		if err := c.Update(context.TODO(), resourceToUpdate); err != nil {
-			if apierrors.IsConflict(err) {
-				return c.ensure(incomingGeneration, gvk, resource)
-			}
-			return false, false, errors.Wrapf(err,
-				"failed to update resource kind: %s, namespace: %s, name %s",
-				gvk.Kind,
-				resource.GetNamespace(),
-				resource.GetName(),
-			)
-		}
-		updated = true
+	if config.Generation <= currentGeneration && !tlsHashChanged && !renderedHashChanged {
+		return false, false, nil
 	}
-	return created, updated, nil
+
+	resourceToUpdate := resource
+	if gvk.Group == "" && gvk.Kind == "Service" {
+		resourceToUpdate, err = serviceForUpdate(resource, current)
+		if err != nil {
+			return false, false, fmt.Errorf("failed preparing Service update: %w", err)
+		}
+	}
+
+	resourceToUpdate.SetResourceVersion(current.GetResourceVersion())
+	if err := c.Update(context.TODO(), resourceToUpdate); err != nil {
+		if apierrors.IsConflict(err) {
+			return c.ensure(config, gvk, resource)
+		}
+		return false, false, fmt.Errorf("failed to update %s %s: %w", gvk.Kind, key, err)
+	}
+	return false, true, nil
+}
+
+func checkDeploymentOwner(deployment metav1.Object, config *proxyv1alpha1.ManagedProxyConfiguration) error {
+	for _, ref := range deployment.GetOwnerReferences() {
+		if ref.UID == config.UID && ref.Kind == "ManagedProxyConfiguration" && ref.Name == config.Name {
+			return nil
+		}
+	}
+	return fmt.Errorf("deployment %s/%s is not owned by ManagedProxyConfiguration %s (UID %s)",
+		deployment.GetNamespace(), deployment.GetName(), config.Name, config.UID)
 }
 
 // serviceForUpdate preserves the network fields assigned by the API server. It mutates a copy so
@@ -397,60 +360,6 @@ func renderedResourceHash(resource client.Object) (string, error) {
 	return addonutils.GetSpecHash(&unstructured.Unstructured{Object: content})
 }
 
-func (c *ManagedProxyConfigurationReconciler) getConditions(s *state) []metav1.Condition {
-	deployedCondition := metav1.Condition{
-		Type:    proxyv1alpha1.ConditionTypeProxyServerDeployed,
-		Status:  metav1.ConditionFalse,
-		Reason:  "NotYetDeployed",
-		Message: "Replicas: " + strconv.Itoa(s.replicas),
-	}
-	if s.isCurrentlyDeployed {
-		deployedCondition.Reason = "SuccessfullyDeployed"
-		deployedCondition.Status = metav1.ConditionTrue
-	}
-
-	proxyServerCondition := metav1.Condition{
-		Type:   proxyv1alpha1.ConditionTypeProxyServerSecretSigned,
-		Status: metav1.ConditionFalse,
-		Reason: "NotYetSigned",
-	}
-	if s.proxyServerCertExpireTime != nil {
-		proxyServerCondition.Status = metav1.ConditionTrue
-		proxyServerCondition.Reason = "SuccessfullySigned"
-		proxyServerCondition.Message = "Expiry:" + s.proxyServerCertExpireTime.String()
-	}
-
-	agentServerCondition := metav1.Condition{
-		Type:   proxyv1alpha1.ConditionTypeAgentServerSecretSigned,
-		Status: metav1.ConditionFalse,
-		Reason: "NotYetSigned",
-	}
-	if s.agentServerCertExpireTime != nil {
-		agentServerCondition.Status = metav1.ConditionTrue
-		agentServerCondition.Reason = "SuccessfullySigned"
-		agentServerCondition.Message = "Expiry:" + s.agentServerCertExpireTime.String()
-	}
-
-	conditions := []metav1.Condition{
-		deployedCondition,
-		proxyServerCondition,
-		agentServerCondition,
-	}
-
-	// Add user server condition if certificate time is available
-	if s.userServerCertExpireTime != nil {
-		userServerCondition := metav1.Condition{
-			Type:    proxyv1alpha1.ConditionTypeUserServerSecretSigned,
-			Status:  metav1.ConditionTrue,
-			Reason:  "SuccessfullySigned",
-			Message: "Expiry:" + s.userServerCertExpireTime.String(),
-		}
-		conditions = append(conditions, userServerCondition)
-	}
-
-	return conditions
-}
-
 func (c *ManagedProxyConfigurationReconciler) ensureEntrypoint(config *proxyv1alpha1.ManagedProxyConfiguration) (string, error) {
 	if config.Spec.ProxyServer.Entrypoint.Type == proxyv1alpha1.EntryPointTypeLoadBalancerService {
 		proxyService := &corev1.Service{
@@ -478,7 +387,7 @@ func (c *ManagedProxyConfigurationReconciler) ensureEntrypoint(config *proxyv1al
 		}
 		if err := c.Create(context.TODO(), proxyService); err != nil {
 			if !apierrors.IsAlreadyExists(err) {
-				return "", errors.Wrapf(err, "failed to ensure entrypoint service for proxy-server")
+				return "", fmt.Errorf("failed to ensure entrypoint service for proxy-server: %w", err)
 			}
 		}
 	}
@@ -489,7 +398,7 @@ func (c *ManagedProxyConfigurationReconciler) ensureEntrypoint(config *proxyv1al
 		name := config.Spec.ProxyServer.Entrypoint.LoadBalancerService.Name
 		lbSvc, err := c.ServiceGetter.Services(namespace).Get(context.TODO(), name, metav1.GetOptions{})
 		if err != nil {
-			return "", errors.Wrapf(err, "failed to get service %q/%q", namespace, name)
+			return "", fmt.Errorf("failed to get service %q/%q: %w", namespace, name, err)
 		}
 		address := util.LoadBalancerIngressAddress(lbSvc)
 		if len(address) == 0 {
@@ -532,7 +441,7 @@ func (c *ManagedProxyConfigurationReconciler) ensureRotation(config *proxyv1alph
 		config.Spec.Authentication.Dump.Secrets.SigningProxyServerSecretName,
 		sans...)
 	if err := proxyServerRotator.EnsureTargetCertKeyPair(c.CAPair, c.CAPair.Config.Certs); err != nil {
-		return errors.Wrapf(err, "fails to rotate proxy server cert")
+		return fmt.Errorf("failed to rotate proxy server cert: %w", err)
 	}
 
 	// agent sever cert rotation
@@ -541,7 +450,7 @@ func (c *ManagedProxyConfigurationReconciler) ensureRotation(config *proxyv1alph
 		config.Spec.Authentication.Dump.Secrets.SigningAgentServerSecretName,
 		sans...)
 	if err := agentServerRotator.EnsureTargetCertKeyPair(c.CAPair, c.CAPair.Config.Certs); err != nil {
-		return errors.Wrapf(err, "fails to rotate proxy agent cert")
+		return fmt.Errorf("failed to rotate proxy agent cert: %w", err)
 	}
 
 	// proxy client cert rotation
@@ -550,7 +459,7 @@ func (c *ManagedProxyConfigurationReconciler) ensureRotation(config *proxyv1alph
 		config.Spec.Authentication.Dump.Secrets.SigningProxyClientSecretName,
 		sans...)
 	if err := proxyClientRotator.EnsureTargetCertKeyPair(c.CAPair, c.CAPair.Config.Certs, tweakClientCertUsageFunc); err != nil {
-		return errors.Wrapf(err, "fails to rotate proxy client cert")
+		return fmt.Errorf("failed to rotate proxy client cert: %w", err)
 	}
 
 	// user server cert rotation (if configured)
@@ -563,7 +472,7 @@ func (c *ManagedProxyConfigurationReconciler) ensureRotation(config *proxyv1alph
 			constant.UserServerSecretName,
 			userServerSANs...)
 		if err := userServerRotator.EnsureTargetCertKeyPair(c.CAPair, c.CAPair.Config.Certs); err != nil {
-			return errors.Wrapf(err, "fails to rotate user server cert")
+			return fmt.Errorf("failed to rotate user server cert: %w", err)
 		}
 	}
 
@@ -614,97 +523,13 @@ func (c *ManagedProxyConfigurationReconciler) ensureNamespace(config *proxyv1alp
 					Name: config.Spec.ProxyServer.Namespace,
 				},
 			}); err != nil {
-				return errors.Wrapf(err, "failed creating namespace %q on absence", config.Spec.ProxyServer.Namespace)
+				return fmt.Errorf("failed creating namespace %q on absence: %w", config.Spec.ProxyServer.Namespace, err)
 			}
 			return nil
 		}
-		return errors.Wrapf(err, "failed check namespace %q's presence", config.Spec.ProxyServer.Namespace)
+		return fmt.Errorf("failed check namespace %q's presence: %w", config.Spec.ProxyServer.Namespace, err)
 	}
 	return nil
-}
-
-type state struct {
-	isCurrentlyDeployed       bool
-	isRedeployed              bool
-	isSigned                  bool
-	replicas                  int
-	proxyServerCertExpireTime *metav1.Time
-	agentServerCertExpireTime *metav1.Time
-	userServerCertExpireTime  *metav1.Time
-}
-
-func (c *ManagedProxyConfigurationReconciler) getCurrentState(isRedeployed bool, config *proxyv1alpha1.ManagedProxyConfiguration) (*state, error) {
-	namespace := config.Spec.ProxyServer.Namespace
-	name := config.Name
-	isCurrentlyDeployed := true
-	scale, err := c.DeploymentGetter.Deployments(namespace).GetScale(context.TODO(), name, metav1.GetOptions{})
-	if err != nil {
-		if apierrors.IsNotFound(err) {
-			isCurrentlyDeployed = false
-		} else {
-			return nil, err
-		}
-	}
-	isSigned := true
-	proxyServerSecret, err := c.SecretGetter.Secrets(namespace).
-		Get(context.TODO(),
-			config.Spec.Authentication.Dump.Secrets.SigningProxyServerSecretName,
-			metav1.GetOptions{})
-	if err != nil {
-		if apierrors.IsNotFound(err) {
-			isSigned = false
-		} else {
-			return nil, err
-		}
-	}
-
-	agentServerSecret, err := c.SecretGetter.Secrets(namespace).
-		Get(context.TODO(),
-			config.Spec.Authentication.Dump.Secrets.SigningAgentServerSecretName,
-			metav1.GetOptions{})
-	if err != nil {
-		if apierrors.IsNotFound(err) {
-			isSigned = false
-		} else {
-			return nil, err
-		}
-	}
-
-	// Check user server certificate if UserServer is configured
-	var userServerCertExpireTime *metav1.Time
-	if config.Spec.UserServer != nil {
-		// User server is always in the same namespace as ProxyServer
-		userServerSecret, err := c.SecretGetter.Secrets(namespace).
-			Get(context.TODO(), constant.UserServerSecretName, metav1.GetOptions{})
-		if err != nil {
-			if !apierrors.IsNotFound(err) {
-				return nil, err
-			}
-			// Secret not found is okay, will be created during rotation
-		} else {
-			userServerCertExpireTime = getPEMCertExpireTime(userServerSecret.Data[corev1.TLSCertKey])
-		}
-	}
-
-	return &state{
-		isCurrentlyDeployed:       isCurrentlyDeployed,
-		isRedeployed:              isRedeployed,
-		isSigned:                  isSigned,
-		replicas:                  int(scale.Status.Replicas),
-		proxyServerCertExpireTime: getPEMCertExpireTime(proxyServerSecret.Data[corev1.TLSCertKey]),
-		agentServerCertExpireTime: getPEMCertExpireTime(agentServerSecret.Data[corev1.TLSCertKey]),
-		userServerCertExpireTime:  userServerCertExpireTime,
-	}, nil
-}
-
-func getPEMCertExpireTime(pemBytes []byte) *metav1.Time {
-	b, _ := pem.Decode(pemBytes)
-	cert, err := x509.ParseCertificate(b.Bytes)
-	if err != nil {
-		log.Error(err, "Failed parsing cert")
-		return nil
-	}
-	return &metav1.Time{Time: cert.NotAfter}
 }
 
 func getAnnotation(list []proxyv1alpha1.AnnotationVar) map[string]string {
