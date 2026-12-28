@@ -204,6 +204,11 @@ func GetClusterProxyValueFunc(
 			return nil, err
 		}
 
+		entrypoint := proxyConfig.Spec.ProxyServer.Entrypoint
+		if entrypoint == nil {
+			entrypoint = &proxyv1alpha1.ManagedProxyConfigurationProxyServerEntrypoint{}
+		}
+
 		// this is how we set the right ingress endpoint for proxy servers to
 		// receive handshakes from proxy agents:
 		// 1. upon "Hostname" type, use the prescribed hostname directly
@@ -212,11 +217,11 @@ func GetClusterProxyValueFunc(
 		serviceEntryPoint := proxyConfig.Spec.ProxyServer.InClusterServiceName + "." + proxyConfig.Spec.ProxyServer.Namespace
 		// find the referenced proxy load-balancer prescribed in the proxy config if there's any
 		var proxyServerLoadBalancerAddress string
-		if proxyConfig.Spec.ProxyServer.Entrypoint.Type == proxyv1alpha1.EntryPointTypeLoadBalancerService {
+		if entrypoint.Type == proxyv1alpha1.EntryPointTypeLoadBalancerService {
 			entrySvc, err := nativeClient.CoreV1().
 				Services(proxyConfig.Spec.ProxyServer.Namespace).
 				Get(context.TODO(),
-					proxyConfig.Spec.ProxyServer.Entrypoint.LoadBalancerService.Name,
+					entrypoint.LoadBalancerService.Name,
 					metav1.GetOptions{})
 			if err != nil {
 				return nil, errors.Wrapf(err, "failed getting proxy loadbalancer")
@@ -232,9 +237,9 @@ func GetClusterProxyValueFunc(
 			"--proxy-server-namespace=" + proxyConfig.Spec.ProxyServer.Namespace,
 		}
 		annotations := make(map[string]string)
-		switch proxyConfig.Spec.ProxyServer.Entrypoint.Type {
+		switch entrypoint.Type {
 		case proxyv1alpha1.EntryPointTypeHostname:
-			serviceEntryPoint = proxyConfig.Spec.ProxyServer.Entrypoint.Hostname.Value
+			serviceEntryPoint = entrypoint.Hostname.Value
 		case proxyv1alpha1.EntryPointTypeLoadBalancerService:
 			serviceEntryPoint = proxyServerLoadBalancerAddress
 		case proxyv1alpha1.EntryPointTypePortForward:
@@ -244,7 +249,7 @@ func GetClusterProxyValueFunc(
 		}
 		annotations[common.AnnotationKeyConfigurationGeneration] = strconv.Itoa(int(proxyConfig.Generation))
 
-		serviceEntryPointPort := proxyConfig.Spec.ProxyServer.Entrypoint.Port
+		serviceEntryPointPort := entrypoint.Port
 		if serviceEntryPointPort == 0 {
 			serviceEntryPointPort = 8091
 		}
