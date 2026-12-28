@@ -7,6 +7,7 @@ import (
 
 	"github.com/spf13/cobra"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/client-go/informers"
@@ -19,7 +20,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
-	"open-cluster-management.io/cluster-proxy/pkg/proxyserver/operator/authentication/selfsigned"
+	"open-cluster-management.io/cluster-proxy/pkg/constant"
 
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
@@ -74,9 +75,17 @@ func runControllerManager(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("create Kubernetes client: %w", err)
 	}
-	secertClient := nativeClient.CoreV1()
-	informerFactory := informers.NewSharedInformerFactory(nativeClient, 10*time.Minute)
-	secertLister := informerFactory.Core().V1().Secrets().Lister()
+	// Watch only the serving certificate, so the cache this controller reconciles
+	// against stays small and its sync is quick.
+	informerFactory := informers.NewSharedInformerFactoryWithOptions(nativeClient, 10*time.Minute,
+		informers.WithNamespace(certificatesNamespace),
+		informers.WithTweakListOptions(func(options *metav1.ListOptions) {
+			options.FieldSelector = fields.OneTermEqualSelector("metadata.name", constant.ServerCertSecretName).String()
+		}))
+	servingSecrets := informerFactory.Core().V1().Secrets()
+	// Instantiate the shared informer before starting the factory; one created
+	// afterwards is never started and its cache never syncs.
+	servingSecrets.Informer()
 
 	go informerFactory.Start(ctx.Done())
 
@@ -98,21 +107,15 @@ func runControllerManager(ctx context.Context) error {
 		return fmt.Errorf("set up controller manager: %w", err)
 	}
 
-	// loading ManagedProxyConfiguration for owner reference
+	// The certificate owner is read per reconcile, so that a configuration deleted
+	// and created again under the same name is followed.
 	proxyClient, err := proxyclient.NewForConfig(mgr.GetConfig())
 	if err != nil {
 		return fmt.Errorf("set up proxy client: %w", err)
 	}
-	proxyConfig, err := proxyClient.ProxyV1alpha1().ManagedProxyConfigurations().Get(
-		ctx, "cluster-proxy", metav1.GetOptions{})
-	if err != nil {
-		return fmt.Errorf("get ManagedProxyConfiguration %q: %w", "cluster-proxy", err)
-	}
-	ownerRef := selfsigned.NewOwnerReferenceFromConfig(proxyConfig)
-
 	// Register CertController
 	err = registerCertController(certificatesNamespace, signerSecretName, signerSecretNamespace,
-		secertLister, secertClient, ownerRef, mgr)
+		servingSecrets, nativeClient.CoreV1(), proxyClient.ProxyV1alpha1().ManagedProxyConfigurations(), mgr)
 	if err != nil {
 		klog.Error(err, "unable to set up cert-controller")
 		return fmt.Errorf("set up cert controller: %w", err)

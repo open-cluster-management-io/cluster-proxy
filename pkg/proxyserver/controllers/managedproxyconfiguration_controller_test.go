@@ -75,6 +75,8 @@ func TestRenderedResourceHashIgnoresMetadata(t *testing.T) {
 func TestEnsureUpdatesRenderedDeploymentWithoutGenerationChange(t *testing.T) {
 	config := newTestConfig(3)
 	config.Name = "cluster-proxy"
+	config.UID = "test-proxy"
+	config.Generation = 1
 	config.Spec.ProxyServer.Namespace = "proxy-system"
 	config.Spec.ProxyServer.Image = "example.invalid/cluster-proxy:old"
 
@@ -102,7 +104,7 @@ func TestEnsureUpdatesRenderedDeploymentWithoutGenerationChange(t *testing.T) {
 	}
 
 	created, updated, err := reconciler.ensure(
-		1,
+		changed,
 		appsv1.SchemeGroupVersion.WithKind("Deployment"),
 		desired,
 	)
@@ -123,6 +125,8 @@ func TestEnsureUpdatesRenderedDeploymentWithoutGenerationChange(t *testing.T) {
 func TestEnsureUpdatesRenderedServiceWithoutGenerationChange(t *testing.T) {
 	config := newTestConfig(3)
 	config.Name = "cluster-proxy"
+	config.UID = "test-proxy"
+	config.Generation = 1
 	config.Spec.ProxyServer.Namespace = "proxy-system"
 	config.Spec.ProxyServer.InClusterServiceName = "proxy-entrypoint"
 
@@ -156,7 +160,7 @@ func TestEnsureUpdatesRenderedServiceWithoutGenerationChange(t *testing.T) {
 	}
 
 	created, updated, err := reconciler.ensure(
-		1,
+		config,
 		corev1.SchemeGroupVersion.WithKind("Service"),
 		desired,
 	)
